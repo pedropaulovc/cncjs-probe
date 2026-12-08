@@ -38,6 +38,15 @@ export const touchFromPinState = (pinState) => {
     return TOUCH_NONE;
 };
 
+// A raw status report line (`<Idle|MPos:…|Pn:PT|…>`) -> its touch, or null for
+// any other line. No `Pn:` field means nothing is touched.
+export const touchFromStatusLine = (line) => {
+    if (!/^<[^<>]*>$/.test(line)) {
+        return null;
+    }
+    return touchFromPinState(/\|Pn:([^|>]*)/.exec(line)?.[1] ?? '');
+};
+
 export const TOUCH_LABELS = {
     [TOUCH_NONE]: 'No touch',
     [TOUCH_PROBE]: 'Touch detected: Probe',

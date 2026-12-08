@@ -15,7 +15,7 @@ import {
     zeroRoutine,
 } from './lib/model.js';
 import { setControllerSettings, setMachinePosition } from './lib/machine-store.js';
-import { TOUCH_BOTH, TOUCH_LABELS, TOUCH_NONE, TOUCH_PROBE, TOUCH_TOOLSETTER, connectivityAfter, touchFromPinState } from './lib/touch.js';
+import { TOUCH_BOTH, TOUCH_LABELS, TOUCH_NONE, TOUCH_PROBE, TOUCH_TOOLSETTER, connectivityAfter, touchFromPinState, touchFromStatusLine } from './lib/touch.js';
 import { embeddingOf, joinPort } from './lib/cncjs.js';
 import {
     BLOCK_CONFIRMING,
@@ -95,8 +95,9 @@ let link = null;
 // last measurement; reference the controller's last $#; m6 a program held at M6;
 // autoRead 'due' | 'done' | 'after-routine' | 'routine-running'
 // (readOffsetsIfDue); setterCheck 'unverified' | 'passed' | 'failed', the setter
-// lock (SETTER_FIRST), kept for this page only. restingTouch: the input touched
-// in the last status reports at rest, and in how many in a row.
+// lock (SETTER_FIRST), kept for this page only. restingReports: for each input,
+// the status reports in a row that showed it touched at rest (followRestingTouch).
+const NO_REST = { probe: 0, toolsetter: 0 };
 const ui = {
     run: 'closed',
     connectivity: 'waiting',
@@ -115,7 +116,7 @@ const ui = {
     m6: initialM6(),
     autoRead: 'due',
     setterCheck: 'unverified',
-    restingTouch: { touch: TOUCH_NONE, reports: 0 },
+    restingReports: NO_REST,
 };
 
 const DIRECTION_LABELS = ['Bottom Left', 'Top Left', 'Top Right', 'Bottom Right'];
@@ -164,7 +165,7 @@ const probeSetting = (key) => ({
 // kind: 'len' (mm, shown in machine units) | 'feed' (mm/min, shown in machine
 // units) | FIXED_UNITS. mode: the mode whose Settings show it.
 const FIELDS = [
-    { id: 'tipDiameter3D', label: 'Tip diameter', kind: 'len', mode: 'zero', ...probeSetting('tipDiameter3D'), title: 'Diameter of probe tip where it touches off the material. (Default 2)' },
+    { id: 'tipDiameter3D', label: 'Tip diameter', kind: 'len', mode: 'zero', ...probeSetting('tipDiameter3D'), title: 'Effective diameter of the probe tip where it touches off the material: the WP-500\'s ruby ball is 3 mm; calibrate it on a part of known width. (Default 3)' },
     { id: 'xyRetract3D', label: 'XY retract', kind: 'len', mode: 'zero', ...probeSetting('xyRetract3D'), title: 'How much extra to move off the surface when probing. (Default 10)' },
     { id: 'probeFastFeedrate', label: 'Fast find', kind: 'feed', mode: 'zero', ...probeSetting('probeFastFeedrate'), title: 'Probe speed before the first touch-off. (Default 150)' },
     { id: 'probeFeedrate', label: 'Slow find', kind: 'feed', mode: 'zero', ...probeSetting('probeFeedrate'), title: 'Speed for the more accurate second touch-off. (Default 75)' },
@@ -260,9 +261,9 @@ function renderFields() {
 
 // A stored value can still be wrong next to another one (Swap Z above Travel Z).
 const markField = (input, field, problem) => {
-    if (problem) input.setAttribute('aria-invalid', 'true');
+    if (problem) setAttr(input, 'aria-invalid', 'true');
     else input.removeAttribute('aria-invalid');
-    input.title = problem ?? field.title;
+    setProp(input, 'title', problem ?? field.title);
 };
 
 $('fields').addEventListener('input', (e) => {
@@ -295,46 +296,66 @@ const statusText = () => {
     return parts.join(' · ');
 };
 
+// DOM writes only on change: CNCjs's Custom Widget re-measures the iframe on any
+// mutation in it (a MutationObserver on the body sets its height to 0, then to the
+// body's scrollHeight), status reports re-render several times a second, and
+// rewriting the preview's text would clear a selection in it.
+const setProp = (el, key, value) => {
+    if (el[key] !== value) el[key] = value;
+};
+const setText = (el, text) => setProp(el, 'textContent', text);
+const setAttr = (el, name, value) => {
+    if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+};
+const setData = (el, key, value) => {
+    if (el.dataset[key] !== value) el.dataset[key] = value;
+};
 const setPressed = (button, on) => {
-    button.classList.toggle('active', on);
-    button.setAttribute('aria-pressed', String(on));
+    if (button.classList.contains('active') !== on) button.classList.toggle('active', on);
+    setAttr(button, 'aria-pressed', String(on));
 };
 
 function renderRunPanel(command) {
     const direction = Number(settings.probe.direction);
-    $('run').hidden = ui.run !== 'open';
-    $('run-title').textContent = `Probe - ${command.id}`;
-    $('direction-warning').hidden = direction === 0;
-    $('direction-warning').textContent = `Warning - Probing ${DIRECTION_LABELS[direction] ?? 'Unknown'} corner. Verify this is correct before starting.`;
-    $('probe-start').disabled = ui.connectivity !== 'confirmed' || !clickable();
-    $('circuit-wait').hidden = ui.connectivity === 'confirmed';
+    setProp($('run'), 'hidden', ui.run !== 'open');
+    setText($('run-title'), `Probe - ${command.id}`);
+    setProp($('direction-warning'), 'hidden', direction === 0);
+    setText($('direction-warning'), `Warning - Probing ${DIRECTION_LABELS[direction] ?? 'Unknown'} corner. Verify this is correct before starting.`);
+    setProp($('probe-start'), 'disabled', ui.connectivity !== 'confirmed' || !clickable());
+    setProp($('circuit-wait'), 'hidden', ui.connectivity === 'confirmed');
 }
 
 // An input that reads touched at rest stops every probe move before it starts
 // (G38.2 refuses with ALARM 4): FluidNC ORs the probe and the toolsetter.
-const SETTER_AT_REST = 'Toolsetter reads touched at rest: setter unplugged or its wire broken. Every probe move will refuse to start (ALARM 4).';
+const REFUSES = 'Every probe move will refuse to start (ALARM 4).';
 const REST_HINTS = {
-    [TOUCH_TOOLSETTER]: SETTER_AT_REST,
-    [TOUCH_BOTH]: SETTER_AT_REST,
-    [TOUCH_PROBE]: '3D probe reads touched at rest: stylus deflected or resting on something. Every probe move will refuse to start (ALARM 4).',
+    [TOUCH_TOOLSETTER]: `Toolsetter reads touched at rest: setter unplugged or its wire broken. ${REFUSES}`,
+    [TOUCH_PROBE]: `3D probe reads touched at rest: stylus deflected or resting on something. ${REFUSES}`,
+    [TOUCH_BOTH]: `Toolsetter and 3D probe read touched at rest: setter unplugged or its wire broken, and the stylus deflected or resting on something. ${REFUSES}`,
 };
 
-// Counts the status reports in a row that show the same input touched while
-// the machine is Idle and nothing is fed or followed.
+// At rest: Idle, and nothing fed, run or followed.
+const resting = () => portReady() && machine.activeState === 'Idle' && machine.feeder !== 'busy'
+    && machine.workflowState !== 'running' && ui.tcAction === 'none';
+
+// Counts, for each input, the status reports in a row that show it touched at rest.
 function followRestingTouch() {
-    const resting = portReady() && machine.activeState === 'Idle' && machine.feeder !== 'busy' && ui.tcAction === 'none';
-    const touch = resting ? machine.touch : TOUCH_NONE;
-    const same = touch !== TOUCH_NONE && touch === ui.restingTouch.touch;
-    ui.restingTouch = { touch, reports: same ? ui.restingTouch.reports + 1 : 1 };
+    const touch = resting() ? machine.touch : TOUCH_NONE;
+    ui.restingReports = {
+        probe: [TOUCH_PROBE, TOUCH_BOTH].includes(touch) ? ui.restingReports.probe + 1 : 0,
+        toolsetter: [TOUCH_TOOLSETTER, TOUCH_BOTH].includes(touch) ? ui.restingReports.toolsetter + 1 : 0,
+    };
 }
 
 // Shown once more than one report agrees, and not for a needle pushed on purpose
 // for the connection test.
 const restHint = () => {
-    const { touch, reports } = ui.restingTouch;
-    if (touch === TOUCH_NONE || reports < 2 || touch !== machine.touch || !portReady() || ui.tcAction !== 'none') return null;
-    if (touch === TOUCH_PROBE && ui.run === 'open') return null;
-    return REST_HINTS[touch];
+    if (!resting()) return null;
+    const setter = ui.restingReports.toolsetter >= 2;
+    const probe = ui.restingReports.probe >= 2 && ui.run !== 'open';
+    if (setter && probe) return REST_HINTS[TOUCH_BOTH];
+    if (setter) return REST_HINTS[TOUCH_TOOLSETTER];
+    return probe ? REST_HINTS[TOUCH_PROBE] : null;
 };
 
 // ---------- Tool change mode (setter reference) ----------
@@ -427,7 +448,7 @@ const mmText = (value) => (Number.isFinite(value) ? value.toFixed(3) : '—');
 function renderReference() {
     const { g54, g593, tlo } = ui.reference;
     const state = referenceState(ui.reference);
-    $('tc-reference').dataset.state = state;
+    setData($('tc-reference'), 'state', state);
     setText($('tc-g54z'), mmText(g54?.[2]));
     setText($('tc-r'), mmText(g593?.[2]));
     // Grbl reports [TLO:z]; FluidNC one value per axis, Z third
@@ -435,7 +456,7 @@ function renderReference() {
     setText($('tc-state'), REFERENCE_TEXT[state][0]);
     setText($('tc-state-note'), REFERENCE_TEXT[state][1]);
     const result = ui.tcResult;
-    $('tc-result').hidden = !result;
+    setProp($('tc-result'), 'hidden', !result);
     if (!result) return;
     setText($('tc-before'), mmText(result.before));
     setText($('tc-after'), mmText(result.after));
@@ -457,104 +478,94 @@ const M6_NOTES = {
     [M6_MEASURED]: 'Tool measured. Check the new work Z0, then Resume program.',
 };
 
-function renderToolChange(routine) {
-    const locked = ui.setterCheck !== 'passed';
+function renderToolChange() {
+    const routine = toolChangeRoutine();
+    const setterLocked = ui.setterCheck !== 'passed';
     for (const b of document.querySelectorAll('[data-tc]')) {
-        b.disabled = !tcEnabled(b.dataset.tc, routine);
-        b.title = locked && TC_ACTIONS[b.dataset.tc].setter ? SETTER_FIRST : b.dataset.help;
+        setProp(b, 'disabled', !tcEnabled(b.dataset.tc, routine));
+        setProp(b, 'title', setterLocked && TC_ACTIONS[b.dataset.tc].setter ? SETTER_FIRST : b.dataset.help);
     }
-    $('tc-lock').hidden = !locked;
-    $('tc-setter-check').dataset.state = ui.setterCheck;
+    setProp($('tc-lock'), 'hidden', !setterLocked);
+    setData($('tc-setter-check'), 'state', ui.setterCheck);
     setText($('tc-setter-check'), `Setter: ${SETTER_TEXT[ui.setterCheck]}`);
     const active = m6Active(ui.m6);
     const reference = referenceState(ui.reference);
-    $('tc-m6').hidden = !active;
+    setProp($('tc-m6'), 'hidden', !active);
     // the M6 panel carries its own Go and Measure
-    $('tc-change').hidden = active;
+    setProp($('tc-change'), 'hidden', active);
     if (active) {
         const msg = ui.m6.pause?.msg;
         setText($('tc-m6-title'), msg ? `Program paused at M6 (${msg})` : 'Program paused at M6');
-        const locked = ui.m6.state === M6_MEASURED && !canResume(ui.m6, reference) ? ` The reference reads ${reference}: Resume program stays locked.` : '';
-        setText($('tc-m6-note'), `${M6_NOTES[ui.m6.state]}${locked}`);
+        const resumeNote = ui.m6.state === M6_MEASURED && !canResume(ui.m6, reference) ? ` The reference reads ${reference}: Resume program stays locked.` : '';
+        setText($('tc-m6-note'), `${M6_NOTES[ui.m6.state]}${resumeNote}`);
     }
-    $('tc-resume').disabled = !canResume(ui.m6, reference) || !clickable();
+    setProp($('tc-resume'), 'disabled', !canResume(ui.m6, reference) || !clickable());
 
     const prompt = tcPrompt();
-    $('tc-prompt').hidden = !prompt;
+    setProp($('tc-prompt'), 'hidden', !prompt);
     setText($('tc-prompt-text'), prompt ?? '');
-    const touch = $('tc-touch');
-    touch.dataset.touch = machine.touch;
-    touch.dataset.link = portReady() ? 'on' : 'off';
-    setText($('tc-touch-text'), portReady() ? TOUCH_LABELS[machine.touch] : 'No device connected');
+    renderTouch($('tc-touch'), $('tc-touch-text'));
 
     renderReference();
     let note = routine.reason ?? '';
     if (!note && machine.workflowState === 'paused' && !active) note = 'The program is paused, but not at an M6: resume or stop it in CNCjs first.';
     if (!note && active) note = 'Z zero and Setter reference are off while a program is paused.';
     setText($('tc-note'), note);
+
+    setText($('code-note'), routine.reason ?? 'Each button sends its block as shown, in machine mm. The controller evaluates the [#…] parameters and the o100 interlock; CNCjs passes them through.');
+    // the buttons' blocks; the widget's own $# read is not one
+    setText($('gcode'), routine.reason ? '' : Object.entries(TC_ACTIONS)
+        .filter(([id]) => routine.blocks[id])
+        .flatMap(([id, action], i) => [...(i ? [''] : []), `; ${action.label}`, ...routine.blocks[id]])
+        .join('\n'));
 }
 
-function render() {
+function renderZero() {
     const command = selectedCommand(settings);
-    $('status').textContent = statusText();
-    for (const b of document.querySelectorAll('[data-mode]')) setPressed(b, b.dataset.mode === settings.mode);
-
-    const touch = $('touch');
-    touch.dataset.touch = machine.touch;
-    touch.dataset.link = portReady() ? 'on' : 'off';
-    $('touch-text').textContent = portReady() ? TOUCH_LABELS[machine.touch] : 'No device connected';
-    $('connectivity-test').checked = Boolean(settings.probe.connectivityTest);
-    const hint = restHint();
-    $('rest-hint').hidden = !hint;
-    setText($('rest-hint'), hint ?? '');
-
-    $('zero').hidden = settings.mode !== 'zero';
-    // Tool change's tap gates are the connection test, done by the controller
-    $('tool-change').hidden = settings.mode !== 'toolChange';
-    $('connectivity-row').hidden = settings.mode === 'toolChange';
-
     for (const b of document.querySelectorAll('[data-command]')) setPressed(b, b.dataset.command === command.id);
     for (const b of document.querySelectorAll('[data-direction]')) setPressed(b, Number(b.dataset.direction) === Number(settings.probe.direction));
     const image = new URL(`./assets/${IMAGES[command.id]}`, import.meta.url).href;
-    if ($('probe-image').src !== image) $('probe-image').src = image;
+    setProp($('probe-image'), 'src', image);
+    setProp($('connectivity-test'), 'checked', Boolean(settings.probe.connectivityTest));
 
     const zero = zeroRoutine(settings, routineMachine());
-    $('probe-open').disabled = !clickable() || Boolean(zero.reason);
-    // the feeder drains long before a block of rapids ends, so Stop also stays while one is followed
-    $('stop').hidden = machine.feeder !== 'busy' && ui.tcAction === 'none';
+    setProp($('probe-open'), 'disabled', !clickable() || Boolean(zero.reason));
     renderRunPanel(command);
 
-    const toolChange = toolChangeRoutine();
-    if (settings.mode === 'toolChange') renderToolChange(toolChange);
+    const assumed = machine.link === 'joined' ? '' : ' Without a machine this assumes Grbl in G21, G90.';
+    setText($('code-note'), zero.reason ?? `Sent to CNCjs when you start the probe.${assumed}`);
+    setText($('gcode'), zero.lines ? zero.lines.join('\n') : '');
+}
+
+function renderTouch(lamp, text) {
+    setData(lamp, 'touch', machine.touch);
+    setData(lamp, 'link', portReady() ? 'on' : 'off');
+    setText(text, portReady() ? TOUCH_LABELS[machine.touch] : 'No device connected');
+}
+
+function render() {
+    setText($('status'), statusText());
+    for (const b of document.querySelectorAll('[data-mode]')) setPressed(b, b.dataset.mode === settings.mode);
+    renderTouch($('touch'), $('touch-text'));
+    const hint = restHint();
+    setProp($('rest-hint'), 'hidden', !hint);
+    setText($('rest-hint'), hint ?? '');
+
+    setProp($('zero'), 'hidden', settings.mode !== 'zero');
+    // Tool change's tap gates are the connection test, done by the controller
+    setProp($('tool-change'), 'hidden', settings.mode !== 'toolChange');
+    setProp($('connectivity-row'), 'hidden', settings.mode === 'toolChange');
+    // the feeder drains long before a block of rapids ends, so Stop also stays while one is followed
+    setProp($('stop'), 'hidden', machine.feeder !== 'busy' && ui.tcAction === 'none');
+    if (settings.mode === 'zero') renderZero();
+    else renderToolChange();
 
     renderFields();
 
     const message = $('message');
-    message.hidden = !ui.message;
-    message.className = `message alert alert-${ui.message?.kind ?? 'info'}`;
-    message.textContent = ui.message?.text ?? '';
-
-    renderCode(zero, toolChange);
-}
-
-// Assigned only on change: CNCjs status reports re-render several times a second,
-// and rewriting the text would clear a selection in the preview.
-const setText = (el, text) => {
-    if (el.textContent !== text) el.textContent = text;
-};
-function renderCode(zero, toolChange) {
-    if (settings.mode === 'zero') {
-        const assumed = machine.link === 'joined' ? '' : ' Without a machine this assumes Grbl in G21, G90.';
-        setText($('code-note'), zero.reason ?? `Sent to CNCjs when you start the probe.${assumed}`);
-        setText($('gcode'), zero.lines ? zero.lines.join('\n') : '');
-        return;
-    }
-    setText($('code-note'), toolChange.reason ?? 'Each button sends its block as shown, in machine mm. The controller evaluates the [#…] parameters and the o100 interlock; CNCjs passes them through.');
-    // the buttons' blocks; the widget's own $# read is not one
-    setText($('gcode'), toolChange.reason ? '' : Object.entries(TC_ACTIONS)
-        .filter(([id]) => toolChange.blocks[id])
-        .flatMap(([id, action], i) => [...(i ? [''] : []), `; ${action.label}`, ...toolChange.blocks[id]])
-        .join('\n'));
+    setProp(message, 'hidden', !ui.message);
+    setProp(message, 'className', `message alert alert-${ui.message?.kind ?? 'info'}`);
+    setText(message, ui.message?.text ?? '');
 }
 
 // ---------- actions ----------
@@ -680,18 +691,23 @@ function abortToolChangeStep(why, kind) {
     const searched = ui.tcSearchLine >= 0 && ui.tcBlock.written > ui.tcSearchLine;
     clearToolChangeBlock();
     const hint = kind === 'alarm' ? TC_ALARM_HINTS[action]?.(settings.toolChange) : null;
-    const setter = kind === 'alarm' ? setterAfterAlarm(action, searched) : null;
+    const setter = setterAfterAbort(action, kind, searched);
     say([why, `${TC_ACTIONS[action].label} did not finish.`, hint, setter, TC_AFTER[kind]].filter(Boolean).join(' '), 'warning');
     return true;
 }
 
-// An alarm fails the press test. One raised once a setter search was sent may
+// An alarm fails the press test, and a press test that did not finish otherwise
+// proves nothing. A setter search that did not finish, whatever stopped it, may
 // mean the setter stopped triggering, so it has to pass a press test again.
 // Returns what to say about it, or null.
-function setterAfterAlarm(action, searched) {
-    if (action === 'pressTest') {
+function setterAfterAbort(action, kind, searched) {
+    if (action === 'pressTest' && kind === 'alarm') {
         ui.setterCheck = 'failed';
         return 'Setter: failed. The buttons that search for the setter stay off until a press test passes.';
+    }
+    if (action === 'pressTest') {
+        ui.setterCheck = 'unverified';
+        return 'Setter: not verified. Run the Setter press test again.';
     }
     if (!searched) return null;
     ui.setterCheck = 'unverified';
@@ -859,8 +875,13 @@ function onCncjs(name, ...args) {
     if (name === 'link') {
         const [state, message] = args;
         machine = { ...machine, link: state, linkMessage: message };
-        // while the socket is down CNCjs's writes and acks for a block are lost
-        if (state !== 'joined' && ui.tcAction !== 'none') interruptToolChange('The connection to CNCjs was lost.', 'disconnect');
+        if (state !== 'joined') {
+            // nothing the controller said while the socket was down was seen
+            ui.setterCheck = 'unverified';
+            ui.restingReports = NO_REST;
+            // while the socket is down CNCjs's writes and acks for a block are lost
+            if (ui.tcAction !== 'none') interruptToolChange('The connection to CNCjs was lost.', 'disconnect');
+        }
     }
     if (name === 'serialport:open') {
         machine = { ...machine, portState: 'open' };
@@ -878,6 +899,7 @@ function onCncjs(name, ...args) {
         ui.tcDone = 'none';
         ui.tcResult = null;
         ui.setterCheck = 'unverified';
+        ui.restingReports = NO_REST;
     }
     if (name === 'controller:settings') {
         machine = { ...machine, settings: args[1] ?? { settings: {} } };
@@ -922,7 +944,13 @@ function onCncjs(name, ...args) {
         ui.reference = reference;
         if (drained) machine = { ...machine, feeder: 'idle', feederQueue: 0 };
         if (fault) interruptToolChange(`The controller answered "${line}".`, alarm ? 'alarm' : 'error');
-        else followToolChangeBlock({ type: 'read', line });
+        else {
+            // CNCjs shows the report a block asks for before its controller:state,
+            // and the block may end on it: a press still held when Z stopped is in it
+            const reportTouch = touchFromStatusLine(line);
+            if (reportTouch !== null) followToolChangeTouch(reportTouch);
+            followToolChangeBlock({ type: 'read', line });
+        }
         if (reset) {
             interruptToolChange('The controller was reset.', 'reset');
             ui.setterCheck = 'unverified';
@@ -955,7 +983,7 @@ function usePort(port) {
     ui.m6 = initialM6();
     ui.autoRead = 'due';
     ui.setterCheck = 'unverified';
-    ui.restingTouch = { touch: TOUCH_NONE, reports: 0 };
+    ui.restingReports = NO_REST;
     machine = { ...NO_MACHINE, port, link: port ? 'connecting' : 'no-port' };
     setControllerSettings(null);
     setMachinePosition({});

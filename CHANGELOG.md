@@ -38,13 +38,23 @@
   Setter press test first", until a Setter press test has passed in this page; a
   stuck setter would otherwise let their setter search drive the tool into it.
   The Setup area shows Setter: not verified, passed or failed. The press test
-  fails when the 3D probe stops Z or it ends in an alarm; a page load, the port
-  closing or opening again, a controller reset, or an alarm once a setter search
-  was sent make it not verified again. Nothing is stored between page loads.
+  passes on the toolsetter touch in a status report during the creep or in the
+  one the widget asks for once Z stopped, and fails when the 3D probe stops Z or
+  it ends in an alarm. A page load, a lost connection to CNCjs, the port closing
+  or opening again, a controller reset, a press test that does not finish, or a
+  setter search that does not finish (alarm, Stop, error line, lost connection)
+  make it not verified again. Nothing is stored between page loads.
 - A note when the machine is Idle with nothing running and an input reads
   touched for more than one status report: the toolsetter (setter unplugged or
-  its wire broken) or the 3D probe (stylus deflected or resting on something).
-  Every probe move would refuse to start with ALARM 4.
+  its wire broken), the 3D probe (stylus deflected or resting on something), or
+  both. Every probe move would refuse to start with ALARM 4.
+- **Tip diameter** defaults to 3 mm, the WP-500's stock φ3 ruby ball (gSender:
+  2 mm). Settings saved before keep the tip diameter they hold; enter 3 in
+  Settings to use it. The README explains how to calibrate the effective
+  diameter on a part of known width.
+- The widget only writes to its page what changed: CNCjs re-measures a Custom
+  Widget's frame on every change inside it, and status reports re-render the
+  widget several times a second. Zero's G-code is only worked out in Zero.
 - Breaking: the widget is cut down to a 3D probe and a fixed toolsetter. Removed:
   the Standard Block, AutoZero, Z Probe and BitZero touch plates with their
   settings (thicknesses, the tool diameter list with Auto and Tip, the plate

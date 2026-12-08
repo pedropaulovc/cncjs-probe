@@ -70,14 +70,17 @@ this page. Go to tool change, Status and the press test itself are always
 available. The Setup area shows **Setter: not verified**, **passed** or
 **failed**.
 
-- The press test passes when the widget sees the toolsetter stop Z.
+- The press test passes when the widget sees the toolsetter stop Z, in a status
+  report during the creep or in the one it asks for once Z stopped.
 - It fails when the 3D probe stops Z instead, or when it ends in an alarm (ALARM
   5: the setter did not respond).
-- The setter goes back to not verified when the page is loaded again, the port
-  is closed or opened again, the controller is reset, or an alarm comes once a
-  setter search was sent. A press test whose touch the widget did not see (it
-  sees status about every 250 ms) leaves it not verified: run it again, holding
-  the plunger until Z stops.
+- The setter goes back to not verified when the page is loaded again, the
+  connection to CNCjs drops, the port is closed or opened again, the controller
+  is reset, a press test does not finish (Stop, an error line, a lost
+  connection), or a block that had already sent its setter search does not
+  finish (an alarm, Stop, an error line, a lost connection). A press test whose
+  touch the widget did not see leaves it not verified: run it again, holding the
+  plunger until Z stops.
 
 Nothing is stored: every page load needs one press.
 
@@ -151,10 +154,20 @@ with **Connection test** on (the default), push the probe needle until the
 indicator turns green before **Start probe** is enabled. Probe touches set work
 X and/or Y with `G10 L20`, compensated by the tip radius.
 
-Settings (in the machine's units): **Tip diameter** (2 mm), **XY retract**
+Settings (in the machine's units): **Tip diameter** (3 mm), **XY retract**
 (10 mm, how far it moves clear of the edge), **Fast find** and **Slow find**
 (150 and 75 mm/min) and **Retraction** (2 mm). The routines run in the machine's
 units (G20 or G21).
+
+The 3 mm default is the WP-500's stock stylus, M4 × 30 with a φ3 ruby ball.
+What counts is the effective diameter: the stylus bends a little before the
+probe triggers, so the ball acts a bit smaller than it is. To calibrate it,
+probe both sides of a part of known width W (a gauge block or a measured
+parallel) with **X**: once from the left edge (a left corner), once from the
+right edge (a right corner), noting G54 X (work X0 in machine coordinates, from
+`$#`) after each. With the tip diameter d that was set,
+`d_eff = d + |X_right − X_left| − W`. Enter it as **Tip diameter** and probe
+again: the two zeros should now be W apart.
 
 Z is not zeroed here: use Tool change's **Z zero + setter reference**, which sets
 work Z0 with the 3D probe and stores the setter reference in one go.
@@ -163,10 +176,10 @@ work Z0 with the 3D probe and stores the setter reference in one go.
 
 When the machine is Idle with nothing running and an input reads touched for
 more than one status report, a note says so: "Toolsetter reads touched at rest:
-setter unplugged or its wire broken", or "3D probe reads touched at rest: stylus
-deflected or resting on something". Either way every probe move will refuse to
-start (ALARM 4), because FluidNC ORs the two inputs. The note does not block
-anything.
+setter unplugged or its wire broken", "3D probe reads touched at rest: stylus
+deflected or resting on something", or both. Either way every probe move will
+refuse to start (ALARM 4), because FluidNC ORs the two inputs. The note does not
+block anything.
 
 ## If one device is out of service
 
@@ -179,9 +192,10 @@ probing is not available.
 **Toolsetter unplugged or its wire broken.** It is normally closed, so it reads
 as touched (`T`). FluidNC ORs the two inputs, so every probe move, 3D probe XY
 included, refuses to start with ALARM 4. That is deliberate: it fails safe. To
-probe XY or Z with the 3D probe anyway, put a normally-closed shunt or parking
-plug in the setter jack. Tool measurement is impossible until the setter works;
-set Z0 by hand for each tool.
+probe XY with the 3D probe anyway, put a normally-closed shunt or parking plug in
+the setter jack. Z cannot be zeroed in the widget then (Z zero + setter
+reference needs the setter): set Z0 by hand for each tool, and tool measurement
+waits until the setter works.
 
 **Setter that never triggers (stuck).** The daily Setter press test catches it
 (ALARM 5), and the setter lock keeps the buttons that search for the setter off

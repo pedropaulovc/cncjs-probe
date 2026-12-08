@@ -66,7 +66,8 @@ export const unitsOf = (machine) => MODAL_UNITS[machine.modalUnits] ?? METRIC_UN
 export const toDisplay = (mm, units) => (units === METRIC_UNITS ? mm : convertToImperial(mm));
 export const fromDisplay = (value, units) => (units === METRIC_UNITS ? value : in2mm(value));
 
-export const selectedCommand = (settings) => PROBE_COMMANDS.find((c) => c.id === settings.command);
+// a settings object loadSettings did not check falls back to XY
+export const selectedCommand = (settings) => PROBE_COMMANDS.find((c) => c.id === settings.command) ?? PROBE_COMMANDS[0];
 
 // The lines the Probe button sends, as gSender's runProbeCommands sends them
 // through 'gcode:safe' with G21. Returns { lines } or { reason }.

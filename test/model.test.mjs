@@ -77,9 +77,9 @@ test('the routines zero only the axes they probe, from the selected corner', () 
     assert.ok(lines('X Touch').includes('G10 L20 P0 X0'));
     assert.ok(lines('Y Touch').includes('G10 L20 P0 Y0'));
     assert.equal(lines('X Touch').some((line) => line.startsWith('G38.2 Y')), false);
-    // the tip radius compensates the touch: 2 mm tip, bottom left then top right
-    assert.ok(lines('XY Touch').includes('%X_THICKNESS=-1'));
-    assert.ok(lines('XY Touch', 2).includes('%X_THICKNESS=1'));
+    // the tip radius compensates the touch: 3 mm tip, bottom left then top right
+    assert.ok(lines('XY Touch').includes('%X_THICKNESS=-1.5'));
+    assert.ok(lines('XY Touch', 2).includes('%X_THICKNESS=1.5'));
     assert.ok(lines('XY Touch', 2).includes('%X_PROBE_DISTANCE=-30'));
 });
 

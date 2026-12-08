@@ -30,14 +30,14 @@ import { convertToImperial } from './units.js';
 
 // store/defaultState/index.ts: widgets.probe, the settings the 3D probe's XY,
 // X and Y routines read (direction is the corner, connectivityTest the check
-// before Start)
+// before Start). The tip is the WP-500's stock φ3 ruby ball (gSender: 2).
 export const DEFAULT_PROBE_SETTINGS = {
     connectivityTest: true,
     probeFeedrate: 75,
     probeFastFeedrate: 150,
     retractionDistance: 2,
     direction: 0,
-    tipDiameter3D: 2,
+    tipDiameter3D: 3,
     xyRetract3D: 10,
 };
 
