@@ -10,6 +10,7 @@ import {
     selectedCommand,
     zeroRoutine,
 } from './lib/model.js';
+import { ZERO_LABELS, zeroProblems } from './lib/zero.js';
 import { TOUCH_BOTH, TOUCH_LABELS, TOUCH_NONE, TOUCH_PROBE, TOUCH_TOOLSETTER, connectivityAfter, touchFromPinState, touchFromStatusLine } from './lib/touch.js';
 import { embeddingOf, joinPort } from './lib/cncjs.js';
 import {
@@ -147,17 +148,20 @@ const say = (text, kind = 'info') => {
 
 // ---------- settings fields (gSender's Config > Probe, SettingsMenu.ts) ----------
 const probeSetting = (key) => ({
+    label: ZERO_LABELS[key],
     get: (s) => s.probe[key],
     set: (s, v) => ({ ...s, probe: { ...s.probe, [key]: v } }),
+    // checked as sent: rounded to the decimals the routine writes
+    problem: () => zeroMemo().problems[key],
 });
 // kind: FIXED_UNITS; every setting is in mm or mm/min, as the blocks run in G21.
 // mode: the mode whose Settings show it.
 const FIELDS = [
-    { id: 'effectiveTipDiameter', label: 'Effective tip diameter', kind: 'mm', mode: 'zero', ...probeSetting('effectiveTipDiameter'), title: 'The diameter the ball acts as when the probe triggers, a little under its real size because the stylus bends first. To calibrate, probe both outer faces of a part of known width W with X and read the slow touch\'s trigger X (PRB) for each: the effective diameter is the span between the two triggers minus W. (Default 2.903)' },
-    { id: 'xyRetract3D', label: 'XY retract', kind: 'mm', mode: 'zero', ...probeSetting('xyRetract3D'), title: 'How much extra to move off the surface when probing. (Default 10)' },
-    { id: 'probeFastFeedrate', label: 'Fast find', kind: 'mmFeed', mode: 'zero', ...probeSetting('probeFastFeedrate'), title: 'Probe speed before the first touch-off. (Default 150)' },
-    { id: 'probeFeedrate', label: 'Slow find', kind: 'mmFeed', mode: 'zero', ...probeSetting('probeFeedrate'), title: 'Speed for the more accurate second touch-off, the one the zero comes from. Calibrate the effective tip diameter at this feed. (Default 30)' },
-    { id: 'retractionDistance', label: 'Retraction', kind: 'mm', mode: 'zero', ...probeSetting('retractionDistance'), title: 'How far the probe moves away after a successful touch. (Default 2)' },
+    { id: 'effectiveTipDiameter', kind: 'mm', mode: 'zero', ...probeSetting('effectiveTipDiameter'), title: 'The diameter the ball acts as when the probe triggers, a little under its real size because the stylus bends first. To calibrate, probe both outer faces of a part of known width W with X and read the slow touch\'s trigger X (PRB) for each: the effective diameter is the span between the two triggers minus W. (Default 2.903)' },
+    { id: 'xyRetract3D', kind: 'mm', mode: 'zero', ...probeSetting('xyRetract3D'), title: 'How much extra to move off the surface when probing. (Default 10)' },
+    { id: 'probeFastFeedrate', kind: 'mmFeed', mode: 'zero', ...probeSetting('probeFastFeedrate'), title: 'Probe speed before the first touch-off. (Default 150)' },
+    { id: 'probeFeedrate', kind: 'mmFeed', mode: 'zero', ...probeSetting('probeFeedrate'), title: 'Speed for the more accurate second touch-off, the one the zero comes from. Calibrate the effective tip diameter at this feed. (Default 30)' },
+    { id: 'retractionDistance', kind: 'mm', mode: 'zero', ...probeSetting('retractionDistance'), title: 'How far the probe moves away after a successful touch. (Default 2)' },
     { id: 'zMaxTravel', label: 'Z max travel ($132)', kind: 'mm', mode: 'toolChange', optional: true, get: (s) => s.zMaxTravel, set: (s, v) => ({ ...s, zMaxTravel: v }), hidden: () => reported().$132 !== undefined, title: 'Your controller does not report $132 (FluidNC 3.x does not). Z travel from home to the bottom, for checking the travel and swap Z.' },
     ...[
         ['setterX', 'machine', 'Machine X of the setter button. (Default -531.006)'],
@@ -393,22 +397,46 @@ const tcPrompt = () => {
     return null;
 };
 
-// Status reports re-render several times a second: compute the blocks and their
-// checks once per settings change. Settings are replaced, never changed in place.
-let tcMemo = { toolChange: null, zTravel: null, problems: {}, routine: null };
+// Status reports re-render several times a second: compute the blocks, their
+// checks and the preview once per settings change. Settings are replaced, never
+// changed in place.
+let tcMemo = { toolChange: null, zTravel: null, problems: {}, routine: null, preview: '' };
 const toolChangeMemo = () => {
     const z = zTravel();
     if (tcMemo.toolChange !== settings.toolChange || tcMemo.zTravel !== z) {
+        const routine = toolChangeBlocks(settings.toolChange, z);
         tcMemo = {
             toolChange: settings.toolChange,
             zTravel: z,
             problems: toolChangeProblems(settings.toolChange, z),
-            routine: toolChangeBlocks(settings.toolChange, z),
+            routine,
+            // the buttons' blocks; the widget's own $# read is not one
+            preview: routine.reason ? '' : Object.entries(TC_ACTIONS)
+                .filter(([id]) => routine.blocks[id])
+                .flatMap(([id, action], i) => [...(i ? [''] : []), `; ${action.label}`, ...routine.blocks[id]])
+                .join('\n'),
         };
     }
     return tcMemo;
 };
 const toolChangeRoutine = () => toolChangeMemo().routine;
+
+// The same for Zero, per probe settings and routine.
+let zMemo = { probe: null, command: null, problems: {}, routine: null, preview: '', image: '' };
+const zeroMemo = () => {
+    if (zMemo.probe !== settings.probe || zMemo.command !== settings.command) {
+        const routine = zeroRoutine(settings);
+        zMemo = {
+            probe: settings.probe,
+            command: settings.command,
+            problems: zeroProblems(settings.probe),
+            routine,
+            preview: routine.lines ? routine.lines.join('\n') : '',
+            image: new URL(`./assets/${IMAGES[selectedCommand(settings).id]}`, import.meta.url).href,
+        };
+    }
+    return zMemo;
+};
 
 const tcEnabled = (id, routine) => {
     if (routine.reason || !clickable()) return false;
@@ -493,26 +521,22 @@ function renderToolChange() {
     setText($('tc-note'), note);
 
     setText($('code-note'), routine.reason ?? 'Each button sends its block as shown, in machine mm. The controller evaluates the [#…] parameters and the o100 interlock; CNCjs passes them through.');
-    // the buttons' blocks; the widget's own $# read is not one
-    setText($('gcode'), routine.reason ? '' : Object.entries(TC_ACTIONS)
-        .filter(([id]) => routine.blocks[id])
-        .flatMap(([id, action], i) => [...(i ? [''] : []), `; ${action.label}`, ...routine.blocks[id]])
-        .join('\n'));
+    setText($('gcode'), toolChangeMemo().preview);
 }
 
 function renderZero() {
     const command = selectedCommand(settings);
     for (const b of document.querySelectorAll('[data-command]')) setPressed(b, b.dataset.command === command.id);
     for (const b of document.querySelectorAll('[data-direction]')) setPressed(b, Number(b.dataset.direction) === Number(settings.probe.direction));
-    const image = new URL(`./assets/${IMAGES[command.id]}`, import.meta.url).href;
-    setProp($('probe-image'), 'src', image);
+    const zero = zeroMemo();
+    setProp($('probe-image'), 'src', zero.image);
     setProp($('connectivity-test'), 'checked', Boolean(settings.probe.connectivityTest));
 
-    setProp($('probe-open'), 'disabled', !clickable());
+    setProp($('probe-open'), 'disabled', !clickable() || Boolean(zero.routine.reason));
     renderRunPanel(command);
 
-    setText($('code-note'), 'Sent to CNCjs when you start the probe, in machine mm. The controller evaluates the [#…] parameters: work X/Y go into G54 from the latched trigger; CNCjs passes them through.');
-    setText($('gcode'), zeroRoutine(settings).join('\n'));
+    setText($('code-note'), zero.routine.reason ?? 'Sent to CNCjs when you start the probe, in machine mm and G54. The controller (FluidNC 4.x) evaluates the [#…] parameters: work X/Y go into G54 from the latched trigger; CNCjs passes them through.');
+    setText($('gcode'), zero.preview);
 }
 
 function renderTouch(lamp, text) {
@@ -591,8 +615,8 @@ $('probe-cancel').addEventListener('click', () => {
     render();
 });
 $('probe-start').addEventListener('click', () => {
-    if (ui.connectivity !== 'confirmed' || !clickable()) return;
-    const lines = zeroRoutine(settings);
+    const { lines } = zeroMemo().routine;
+    if (!lines || ui.connectivity !== 'confirmed' || !clickable()) return;
     ui.run = 'closed';
     const sent = send(lines);
     // the routine moves the head and sets work X/Y with G10 L2
@@ -623,6 +647,8 @@ function zeroRoutineSent() {
     ui.tcResult = null;
     // read $# again once the routine has run: not queued behind it in the feeder
     ui.autoRead = 'after-routine';
+    // the head moves: whatever read touched at rest before is not at rest now
+    ui.restingReports = NO_REST;
 }
 
 // CNCjs's feeder writes its last line and, on that line's ack, clears `pending`
@@ -717,8 +743,9 @@ function followToolChangeBlock(event) {
 // tcGateWindow: when a touch is the tap. 'none' (no gate, or not written yet) ->
 // 'open' (the gate line is out) -> 'closing' (it was acked: the controller acks
 // it when the creep stops, and the feeder writes the next line) -> 'closed'
-// after the next status report, which may still show the tap held. Later probe
-// moves in the block, such as Z zero's setter touch, are not the tap.
+// after the raw status report the widget then asks for, which may still show
+// the tap held. Later probe moves in the block, such as Z zero's setter touch,
+// are not the tap.
 function followTapGateWindow() {
     if (ui.tcGateLine < 0) return;
     const block = ui.tcBlock;
@@ -728,20 +755,26 @@ function followTapGateWindow() {
         ? ![BLOCK_SENT, BLOCK_WRITTEN].includes(block.phase)
         : block.written > ui.tcGateLine + 1;
     if (ui.tcGateWindow === 'none' && out) ui.tcGateWindow = 'open';
-    if (ui.tcGateWindow === 'open' && acked) ui.tcGateWindow = 'closing';
+    if (ui.tcGateWindow === 'open' && acked) {
+        ui.tcGateWindow = 'closing';
+        // its reply comes after the gate's ack on the serial line; a controller:state
+        // may still carry the pins from before the ack
+        link?.command('statusreport');
+    }
 }
 
-// A tap gate block: the first touch seen while the gate is open (or in the report
-// right after it closed) says which input fired. An input already touched when
-// the block was sent ('held') has to read untouched first (the controller refuses
-// that probe move anyway, ALARM 4). CNCjs reports status about every 250 ms, so a
-// quick tap may not be seen at all.
-function followToolChangeTouch(touch) {
+// A tap gate block: the first touch seen while the gate is open (or in the raw
+// report right after its ack) says which input fired. An input already touched
+// when the block was sent ('held') has to read untouched first (the controller
+// refuses that probe move anyway, ALARM 4). CNCjs reports status about every
+// 250 ms, so a quick tap may not be seen at all. fromReport: the touch is from a
+// raw status report in serialport:read, the only thing that closes the window.
+function followToolChangeTouch(touch, fromReport) {
     const gate = TC_ACTIONS[ui.tcAction]?.gate;
     if (!gate) return;
     if (ui.tcGate === 'held' && touch === TOUCH_NONE) ui.tcGate = 'waiting';
     if (!['open', 'closing'].includes(ui.tcGateWindow)) return;
-    if (ui.tcGateWindow === 'closing') ui.tcGateWindow = 'closed';
+    if (ui.tcGateWindow === 'closing' && fromReport) ui.tcGateWindow = 'closed';
     if (ui.tcGate !== 'waiting' || touch === TOUCH_NONE) return;
     ui.tcGate = touch === gate || touch === TOUCH_BOTH ? 'touched' : 'wrong';
     // Z zero's tap gate proves the 3D probe before it searches toward the stock;
@@ -803,6 +836,7 @@ function startBlock(id, lines) {
         ui.tcWait = tapGateSeconds(settings.toolChange);
     }
     ui.tcSent = { reads: ui.reference.reads, g54z: ui.reference.g54?.[2] ?? null };
+    ui.restingReports = NO_REST;
     return true;
 }
 
@@ -865,6 +899,7 @@ function onCncjs(name, ...args) {
         machine = { ...machine, portState: 'open' };
         ui.autoRead = 'due';
         ui.setterCheck = 'unverified';
+        ui.restingReports = NO_REST;
         // the port was opened again under a block: its acks went to the old connection
         if (ui.tcAction !== 'none') interruptToolChange('The port was opened again.', 'disconnect');
     }
@@ -920,7 +955,7 @@ function onCncjs(name, ...args) {
             // CNCjs shows the report a block asks for before its controller:state,
             // and the block may end on it: a press still held when Z stopped is in it
             const reportTouch = touchFromStatusLine(line);
-            if (reportTouch !== null) followToolChangeTouch(reportTouch);
+            if (reportTouch !== null) followToolChangeTouch(reportTouch, true);
             followToolChangeBlock({ type: 'read', line });
         }
         if (reset) {
@@ -938,6 +973,8 @@ function onCncjs(name, ...args) {
         const queue = Number(status.queue) || 0;
         machine = { ...machine, feeder: queue > 0 || status.pending ? 'busy' : 'idle', feederQueue: queue };
     }
+    // what read touched at rest no longer is once the machine runs or a block goes out
+    if (!resting()) ui.restingReports = NO_REST;
     readOffsetsIfDue();
     render();
 }

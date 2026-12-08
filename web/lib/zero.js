@@ -6,9 +6,10 @@
 // past the trigger by its overtravel (0.106 mm after an F100 search on the
 // user's FluidNC 4.1.1). Z, G59.3 and the TLO are never touched.
 //
-// Everything is machine mm: a block sets G21 G94 G49, moves in G91, sets G54
-// (P1) in G90 and ends in G90 G0, which also clears the G38.2 motion mode. The
-// [#…] expressions are the controller's; CNCjs passes them through unchanged.
+// Everything is machine mm in G54, as in Tool change: a block sets G21 G94 G54,
+// moves in G91, sets G54 (P1) in G90 and ends in G90 G0, which also clears the
+// G38.2 motion mode; the machine stays in G21. The [#…] expressions are the
+// controller's (FluidNC 4.x); CNCjs passes them through unchanged.
 
 // Lengths in mm, feeds in mm/min. effectiveTipDiameter is what the ball acts as
 // once the stylus bends to trigger: 2.903 for the user's WP-500 (a φ3.007
@@ -29,6 +30,14 @@ export const ZERO_COMMANDS = [
     { id: 'Y Touch', axes: ['Y'] },
 ];
 
+export const ZERO_LABELS = {
+    effectiveTipDiameter: 'Effective tip diameter',
+    xyRetract3D: 'XY retract',
+    probeFastFeedrate: 'Fast find',
+    probeFeedrate: 'Slow find',
+    retractionDistance: 'Retraction',
+};
+
 // gSender's search length and the extra room it gives Y around the corner
 const SEARCH = 30;
 const CORNER_ROOM = 6;
@@ -40,8 +49,26 @@ export const probeDirections = (corner) => CORNERS[corner] ?? CORNERS[0];
 
 const LATCHED = { X: '#5061', Y: '#5062' };
 
-// at most 3 decimals and no -0; the tip radius keeps 4 (2.903 / 2 = 1.4515)
-const n = (value, decimals = 3) => String(Number(value.toFixed(decimals)) || 0);
+// at most 3 decimals, no exponent and no -0; the tip radius keeps 4 (2.903 / 2 = 1.4515)
+const n = (value, decimals = 3) => String(Number(value.toFixed(decimals)));
+const MAX_VALUE = 100000;
+
+// -> { [key]: message } for every setting that cannot be sent; {} when all are
+// usable. Checked as sent: a feed or length that rounds to 0 is no use, and
+// the tip diameter is sent as a radius with 4 decimals.
+export const zeroProblems = (probe) => {
+    const problems = {};
+    for (const key of Object.keys(ZERO_LABELS)) {
+        const value = probe[key];
+        if (!Number.isFinite(value)) problems[key] = 'Enter a number.';
+        // no machine is this large; also keeps toFixed() from writing an exponent
+        else if (Math.abs(value) >= MAX_VALUE) problems[key] = `Must be less than ${MAX_VALUE}.`;
+        else if (key === 'effectiveTipDiameter') {
+            if (Number((value / 2).toFixed(4)) <= 0) problems[key] = 'Must be more than 0.0001: it is sent as a radius with 4 decimals.';
+        } else if (Number(value.toFixed(3)) <= 0) problems[key] = 'Must be more than 0 as sent, with 3 decimals.';
+    }
+    return problems;
+};
 
 // Search, back off, slow touch, then work zero = latched trigger ± tip radius:
 // probing toward +X the edge is a radius further on, toward -X a radius back.
@@ -59,10 +86,15 @@ const axisProbe = (axis, dir, probe) => {
 };
 
 // The lines the Probe button sends for `command` (a ZERO_COMMANDS entry) from
-// probe.direction's corner.
+// probe.direction's corner. -> { lines } or { reason }.
 export const zeroBlock = (probe, { axes }) => {
+    const problems = Object.entries(zeroProblems(probe));
+    if (problems.length) {
+        const [key, message] = problems[0];
+        return { reason: `Zero setting ${ZERO_LABELS[key]}: ${message}` };
+    }
     const [dx, dy] = probeDirections(Number(probe.direction));
-    const lines = ['G21 G94 G49'];
+    const lines = ['G21 G94 G54'];
     if (axes.length === 1) {
         lines.push(...axisProbe(axes[0], axes[0] === 'X' ? dx : dy, probe));
     } else {
@@ -78,5 +110,5 @@ export const zeroBlock = (probe, { axes }) => {
         );
     }
     lines.push('G90 G0');
-    return lines;
+    return { lines };
 };

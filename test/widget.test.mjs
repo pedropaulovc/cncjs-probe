@@ -180,7 +180,7 @@ test('standalone, the page opens on Tool change with the G-code collapsed, and Z
         assert.equal(await page.getByTestId('touch-status').getAttribute('data-touch'), 'none');
         assert.equal(await page.getByLabel('Connection test').isChecked(), true);
         const code = await page.locator('#gcode').textContent();
-        assert.match(code, /^G21 G94 G49\n/);
+        assert.match(code, /^G21 G94 G54\n/);
         assert.match(code, /\nG10 L2 P1 X\[#5061 \+ 1\.4515\]\n/);
         assert.match(code, /\nG90 G0$/);
         assert.deepEqual(errors, []);
@@ -307,7 +307,7 @@ test('embedded in CNCjs, a machine in G20 gets the same routine, in mm', async (
         const mm = await w.locator('#gcode').textContent();
         await fire('controller:state', 'Grbl', grblState({ units: 'G20' }));
         assert.equal(await w.locator('#gcode').textContent(), mm);
-        assert.match(mm, /^G21 G94 G49\n/);
+        assert.match(mm, /^G21 G94 G54\n/);
         assert.doesNotMatch(mm, /G20/);
         assert.deepEqual(errors, []);
     } finally {
@@ -376,6 +376,14 @@ test('an invalid entry\'s tooltip goes once the field shows a valid value again'
         await field.blur();
         assert.equal(await field.inputValue(), '2.903');
         assert.equal(await field.getAttribute('title'), help);
+        // a value that would go out as F0 is kept but marked, and nothing is sent
+        const slow = page.getByLabel('Slow find');
+        await slow.fill('0.0004');
+        await slow.blur();
+        assert.equal(await slow.getAttribute('aria-invalid'), 'true');
+        assert.equal(await slow.getAttribute('title'), 'Must be more than 0 as sent, with 3 decimals.');
+        assert.equal(await page.locator('#code-note').textContent(), 'Zero setting Slow find: Must be more than 0 as sent, with 3 decimals.');
+        assert.equal(await page.locator('#gcode').textContent(), '');
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -497,6 +505,8 @@ const toolChangeSetup = async ({ offsets = [] } = {}) => {
             await feeder.step({ ack: false });
             await reply('ok');
             await feeder.step();
+            // a controller:state CNCjs builds from the report before the ack, pins and all
+            await page.fire('controller:state', 'Grbl', grblState());
             await reply('<Idle|MPos:-100.000,-50.000,-9.000|FS:0,0|Pn:T>');
             assert.equal(await page.w.locator('#tc-setter-check').innerText(), 'Setter: passed');
             await page.fire('controller:state', 'Grbl', grblState());
@@ -819,9 +829,12 @@ test('embedded in CNCjs, Z zero ignores its own setter touch after a tap gate wh
         await page.passSetter();
         await start('Z zero + setter reference (3D probe only)');
         // the tap came and went between status reports: the gate line is acked unseen
+        const asked = await statusReports(page);
         await feeder.through(3);
         await feeder.step();
-        await fire('controller:state', 'Grbl', grblState({ activeState: 'Run' }));
+        // the widget asks for a report once the gate is acked; that report closes the gate
+        assert.equal(await statusReports(page), asked + 1);
+        await reply('<Run|MPos:-100.000,-50.000,-7.000|FS:150,0>');
         // the deliberate setter touch, much later in the block
         await feeder.through(13);
         await fire('controller:state', 'Grbl', grblState({ pinState: 'T', activeState: 'Run' }));

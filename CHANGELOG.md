@@ -56,15 +56,22 @@
   **Effective tip diameter** setting, default 2.903 mm (the WP-500's φ3 ball,
   measured on a 24.130 mm gauge block); the README explains how to calibrate it
   from the trigger span on a part of known width. The routines run in machine
-  mm whatever the machine's units (`G21 G94 G49` … `G90 G0`), with no `%`
-  variables and no probe dwell, and never touch Z, G59.3 or the TLO. The Zero
-  settings are in mm. A stored tip diameter is dropped. **Slow find** defaults
-  to 30 mm/min (gSender: 75), the feed the default diameter was calibrated at
-  and Tool change's slow touch; the effective diameter has to be calibrated at
-  the Slow find feed.
+  mm and G54, like Tool change (`G21 G94 G54` … `G90 G0`, leaving the machine in
+  G21 and G54), with no `%` variables and no probe dwell, and never touch Z,
+  G59.3 or the TLO. They need a controller that evaluates `#5061`/`#5062` in
+  expressions (FluidNC 4.x). The Zero settings are in mm; one that is not a
+  number, is 100000 or more, or rounds to 0 as sent is marked and keeps Probe
+  off. A stored tip diameter is dropped, and a stored setting of the wrong type
+  takes its default. **Slow find** defaults to 30 mm/min (gSender: 75), the
+  feed the default diameter was calibrated at and Tool change's slow touch; the
+  effective diameter has to be calibrated at the Slow find feed.
 - The widget only writes to its page what changed: CNCjs re-measures a Custom
   Widget's frame on every change inside it, and status reports re-render the
-  widget several times a second. Zero's G-code is only worked out in Zero.
+  widget several times a second. Each mode's G-code preview is worked out once
+  per settings change.
+- A tap gate's window closes on the raw status report the widget asks for once
+  the gate is acked, not on a controller:state, which may still carry the pins
+  from before the ack.
 - Breaking: the widget is cut down to a 3D probe and a fixed toolsetter. Removed:
   the Standard Block, AutoZero, Z Probe and BitZero touch plates with their
   settings (thicknesses, the tool diameter list with Auto and Tip, the plate

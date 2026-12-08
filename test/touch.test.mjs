@@ -35,7 +35,9 @@ test('a raw status report line says which input is touching; other lines say not
     assert.equal(touchFromStatusLine('<Idle|MPos:0.000,0.000,0.000|FS:0,0|Pn:PT|Ov:100,100,100>'), 'both');
     assert.equal(touchFromStatusLine('<Run|MPos:0.000,0.000,0.000|FS:10,0|Pn:P>'), 'probe');
     assert.equal(touchFromStatusLine('<Idle|MPos:0.000,0.000,0.000|FS:0,0>'), 'none');
-    for (const line of ['ok', '[PRB:0.000,0.000,-9.000:1]', 'ALARM:5', '[MSG:Pn:T]']) assert.equal(touchFromStatusLine(line), null, line);
+    // a raw serial line may keep its \r
+    assert.equal(touchFromStatusLine('<Hold:0|MPos:0.000,0.000,0.000|FS:0,0|Pn:T>\r\n'), 'toolsetter');
+    for (const line of ['ok', '[PRB:0.000,0.000,-9.000:1]', 'ALARM:5', '[MSG:Pn:T]', '<>', '< Idle|Pn:T>', '<1|Pn:T>', '<Idle|Pn:T> extra']) assert.equal(touchFromStatusLine(line), null, line);
 });
 
 test('the indicator names the input that fired', () => {

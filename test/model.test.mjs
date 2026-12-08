@@ -48,13 +48,33 @@ test('stored settings of removed modes, plates and routines are dropped', () => 
     assert.equal(selectedCommand(loaded).id, 'XY Touch');
 });
 
+test('a stored setting of the wrong type takes its default instead of breaking the page', () => {
+    const storage = memoryStorage();
+    storage.setItem(STORAGE_KEY, JSON.stringify({
+        mode: 'zero',
+        probe: { xyRetract3D: '10', probeFeedrate: null, effectiveTipDiameter: 3.001, connectivityTest: 'yes', direction: 7 },
+        zMaxTravel: 'big',
+        toolChange: { ...defaultSettings().toolChange, setterX: '-531', swapZ: -60 },
+    }));
+    const loaded = loadSettings(storage);
+    const defaults = defaultSettings();
+    assert.deepEqual(loaded, {
+        ...defaults,
+        mode: 'zero',
+        probe: { ...defaults.probe, effectiveTipDiameter: 3.001 },
+        toolChange: { ...defaults.toolChange, swapZ: -60 },
+    });
+    assert.ok(zeroRoutine(loaded).lines);
+});
+
 test('the Probe button sends the selected routine from the selected corner', () => {
-    const lines = (command, direction = 0) => zeroRoutine({ ...defaultSettings(), command, probe: { ...defaultSettings().probe, direction } });
+    const lines = (command, direction = 0) => zeroRoutine({ ...defaultSettings(), command, probe: { ...defaultSettings().probe, direction } }).lines;
     assert.ok(lines('XY Touch').includes('G10 L2 P1 X[#5061 + 1.4515]'));
     assert.ok(lines('XY Touch').includes('G10 L2 P1 Y[#5062 + 1.4515]'));
     assert.equal(lines('X Touch').some((line) => line.includes('Y')), false);
     assert.equal(lines('Y Touch', 2).some((line) => line.includes('X')), false);
     assert.ok(lines('Y Touch', 2).includes('G10 L2 P1 Y[#5062 - 1.4515]'));
     // a command loadSettings did not check is XY
-    assert.deepEqual(zeroRoutine({ ...defaultSettings(), command: 'Z Touch' }), lines('XY Touch'));
+    assert.deepEqual(zeroRoutine({ ...defaultSettings(), command: 'Z Touch' }).lines, lines('XY Touch'));
+    assert.match(zeroRoutine({ ...defaultSettings(), probe: { ...defaultSettings().probe, retractionDistance: 0 } }).reason, /^Zero setting Retraction:/);
 });

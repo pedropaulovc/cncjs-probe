@@ -23,17 +23,19 @@ cncjs --mount /probe:node_modules/cncjs-probe/web
 ```
 
 In CNCjs, add a **Custom Widget** and set its URL to `/probe/`. Open a port and
-the widget follows that machine. It works with CNCjs's Grbl controller (Grbl,
-grblHAL and FluidNC).
+the widget follows that machine, through CNCjs's Grbl controller. Both modes
+send G-code with controller-side `#` parameters (`#5061`-`#5063`, `#5223`,
+`#5381`-`#5383`) and expressions, as FluidNC 4.x has; plain Grbl 1.1 rejects
+them.
 
 Opened on its own (any static server on the `web` directory), the page only
 previews the G-code.
 
-The widget reads `$13` (report inches), `$22` (homing) and `$132` (Z max travel)
-from CNCjs's copy of the controller settings. FluidNC 4.x reports them in `$$`;
-FluidNC 3.x reports none of them. On a controller that does not report `$132`,
-fill in **Settings → Z max travel ($132)** in Tool change mode; without it, Z
-travel is taken as 356 mm.
+The widget reads `$13` (report inches) and `$132` (Z max travel) from CNCjs's
+copy of the controller settings. FluidNC 4.x reports them in `$$`; FluidNC 3.x
+reports neither. On a controller that does not report `$132`, fill in
+**Settings → Z max travel ($132)** in Tool change mode; without it, Z travel is
+taken as 356 mm.
 
 ## Tool change (setter reference)
 
@@ -160,9 +162,16 @@ the probe stopped: the controller stops a little past the trigger (0.106 mm
 after an F100 search on this machine). Each routine sets G54 from the trigger
 the controller latched, in machine coordinates: probing toward +X
 `G10 L2 P1 X[#5061 + R]`, toward -X `X[#5061 - R]`, and the same for Y with
-`#5062`, where R is half the effective tip diameter. Z, G59.3 and the tool
-length offset are left alone. A routine starts with `G21 G94 G49` and ends in
-`G90 G0`, whatever units the machine was in.
+`#5062`, where R is half the effective tip diameter. That needs a controller
+that evaluates `#5061`/`#5062` in expressions, as FluidNC 4.x does. Z, G59.3
+and the tool length offset are left alone. Like Tool change, Zero works in G54:
+a routine starts with `G21 G94 G54` and ends in `G90 G0`, so the machine is
+left in G21 and G54 whatever it was in; set `G20` again afterwards if you work
+in inches.
+
+A setting that rounds to 0 as sent (3 decimals; the tip diameter is sent as a
+radius with 4), is not a number, or is 100000 or more is marked in Settings,
+and **Probe** stays off until it is fixed.
 
 Settings, in mm: **Effective tip diameter** (2.903), **XY retract** (10, how far
 it moves clear of the edge), **Fast find** and **Slow find** (150 and 30

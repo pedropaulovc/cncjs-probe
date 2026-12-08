@@ -20,14 +20,24 @@ export const defaultSettings = () => ({
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+// A stored value of the default's kind: a finite number for a number (null too
+// for zMaxTravel's null), the same type otherwise.
+const sameKind = (base, value) => {
+    if (typeof base === 'number') return Number.isFinite(value);
+    if (base === null) return value === null || Number.isFinite(value);
+    return typeof value === typeof base;
+};
+
 // Stored values over the defaults, key by key: a setting added later gets its
-// default, and a stored one the widget no longer has is dropped.
+// default, a stored one the widget no longer has is dropped, and one of the
+// wrong kind (a string or null for a number) takes its default.
 const mergeOver = (base, saved) => {
     if (!isObject(saved)) return base;
     const out = { ...base };
     for (const key of Object.keys(base)) {
         if (!(key in saved)) continue;
-        out[key] = isObject(base[key]) ? mergeOver(base[key], saved[key]) : saved[key];
+        if (isObject(base[key])) out[key] = mergeOver(base[key], saved[key]);
+        else if (sameKind(base[key], saved[key])) out[key] = saved[key];
     }
     return out;
 };
@@ -44,6 +54,7 @@ export const loadSettings = (storage) => {
     // a mode or routine the widget no longer offers
     if (!MODES.includes(merged.mode)) merged.mode = base.mode;
     if (!ZERO_COMMANDS.some((c) => c.id === merged.command)) merged.command = base.command;
+    if (![0, 1, 2, 3].includes(merged.probe.direction)) merged.probe.direction = base.probe.direction;
     return merged;
 };
 
@@ -58,5 +69,5 @@ export const saveSettings = (storage, settings) => {
 // a settings object loadSettings did not check falls back to XY
 export const selectedCommand = (settings) => ZERO_COMMANDS.find((c) => c.id === settings.command) ?? ZERO_COMMANDS[0];
 
-// The lines the Probe button sends.
+// The lines the Probe button sends. -> { lines } or { reason }.
 export const zeroRoutine = (settings) => zeroBlock(settings.probe, selectedCommand(settings));

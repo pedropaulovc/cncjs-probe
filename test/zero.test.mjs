@@ -3,17 +3,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { ZERO_COMMANDS, ZERO_DEFAULTS, zeroBlock } from '../web/lib/zero.js';
+import { ZERO_COMMANDS, ZERO_DEFAULTS, zeroBlock, zeroProblems } from '../web/lib/zero.js';
 
 const require = createRequire(import.meta.url);
 const translateExpression = require('./vendor/cncjs/server/lib/translate-expression.js').default;
 
 const command = (id) => ZERO_COMMANDS.find((c) => c.id === id);
-const block = (id, direction, probe = {}) => zeroBlock({ ...ZERO_DEFAULTS, ...probe, direction }, command(id));
+const block = (id, direction, probe = {}) => zeroBlock({ ...ZERO_DEFAULTS, ...probe, direction }, command(id)).lines;
 
 test('XY from the bottom left: gSender\'s moves, then G54 from the triggers', () => {
     assert.deepEqual(block('XY Touch', 0), [
-        'G21 G94 G49',
+        'G21 G94 G54',
         // off the edge, then beside the stock for X (XY retract + retraction + radius)
         'G91 G0 X-2',
         'G91 G0 Y13.451',
@@ -38,7 +38,7 @@ test('XY from the bottom left: gSender\'s moves, then G54 from the triggers', ()
 
 test('XY from the top right probes toward -X and -Y, so the edge is a radius back', () => {
     assert.deepEqual(block('XY Touch', 2, { effectiveTipDiameter: 3, retractionDistance: 1.5, xyRetract3D: 7.25, probeFastFeedrate: 300, probeFeedrate: 40 }), [
-        'G21 G94 G49',
+        'G21 G94 G54',
         'G91 G0 X1.5',
         'G91 G0 Y-10.25',
         'G91 G38.2 X-30 F300',
@@ -61,7 +61,7 @@ test('XY from the top right probes toward -X and -Y, so the edge is a radius bac
 
 test('X and Y alone probe only their axis, from the corner\'s side', () => {
     assert.deepEqual(block('X Touch', 3), [
-        'G21 G94 G49',
+        'G21 G94 G54',
         'G91 G38.2 X-30 F150',
         'G91 G0 X2',
         'G91 G38.2 X-3 F30',
@@ -71,7 +71,7 @@ test('X and Y alone probe only their axis, from the corner\'s side', () => {
         'G90 G0',
     ]);
     assert.deepEqual(block('Y Touch', 1), [
-        'G21 G94 G49',
+        'G21 G94 G54',
         'G91 G38.2 Y-30 F150',
         'G91 G0 Y2',
         'G91 G38.2 Y-3 F30',
@@ -99,14 +99,33 @@ test('the routines leave Z, G59.3 and the tool length offset alone, and use no s
     for (const { id } of ZERO_COMMANDS) {
         for (const corner of [0, 1, 2, 3]) {
             const lines = block(id, corner);
-            assert.equal(lines[0], 'G21 G94 G49');
+            assert.equal(lines[0], 'G21 G94 G54');
             assert.equal(lines.at(-1), 'G90 G0');
             for (const line of lines) {
-                assert.doesNotMatch(line, /Z|G10 L20|P9|G43|G4 |\$G|G80|%/, `${id} corner ${corner}: ${line}`);
+                assert.doesNotMatch(line, /Z|G10 L20|P9|G43|G49|G4 |\$G|G80|%/, `${id} corner ${corner}: ${line}`);
             }
             assert.ok(lines.filter((l) => l.startsWith('G10')).every((l) => /^G10 L2 P1 [XY]\[#506[12] [+-] [\d.]+\]$/.test(l)));
         }
     }
+});
+
+test('a setting that would send F0, a zero move, an exponent or NaN stops the routine', () => {
+    assert.deepEqual(zeroProblems(ZERO_DEFAULTS), {});
+    const bad = {
+        probeFeedrate: 0.0004, // F0
+        retractionDistance: 0.0001, // G0 X0, then the slow touch starts on the stock
+        probeFastFeedrate: 1e25, // F1e+25
+        xyRetract3D: Number.NaN,
+        effectiveTipDiameter: -2.903,
+    };
+    const problems = zeroProblems({ ...ZERO_DEFAULTS, ...bad });
+    assert.deepEqual(Object.keys(problems).sort(), Object.keys(bad).sort());
+    assert.match(problems.probeFastFeedrate, /less than 100000/);
+    assert.match(problems.xyRetract3D, /Enter a number/);
+    // the tip goes out as a radius with 4 decimals
+    assert.deepEqual(zeroProblems({ ...ZERO_DEFAULTS, effectiveTipDiameter: 0.0002 }), {});
+    assert.ok(zeroProblems({ ...ZERO_DEFAULTS, effectiveTipDiameter: 0.00009 }).effectiveTipDiameter);
+    assert.deepEqual(zeroBlock({ ...ZERO_DEFAULTS, probeFeedrate: 0.0004 }, command('X Touch')), { reason: 'Zero setting Slow find: Must be more than 0 as sent, with 3 decimals.' });
 });
 
 test('CNCjs\'s feeder passes every line through translate-expression unchanged', () => {
