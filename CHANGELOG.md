@@ -26,6 +26,14 @@
 - Settings for the setter position, travel and swap Z, search distances and
   feeds, back-off and tap gate, in machine mm, checked together (swap Z at or
   below travel Z, both inside Z travel).
+- A Tool change step counts as finished once the controller has acked its last
+  line and a status report after that ack reads Idle, not when CNCjs's feeder
+  drains: rapids are acked while the machine still moves. Stop stays visible
+  until then.
+- Fix: after a routine whose last line was still running at a CNCjs status tick,
+  the widget could keep thinking the feeder was busy (CNCjs does not report the
+  drain), leaving Stop shown and Probe disabled. The ack of the last line now
+  counts as the feeder draining.
 
 ## [0.1.2] - 2026-11-20
 

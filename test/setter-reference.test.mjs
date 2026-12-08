@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import {
+    BLOCK_MARKER,
     DEFAULT_TOOL_CHANGE,
     M6_MEASURED,
     M6_NONE,
@@ -18,6 +19,8 @@ import {
     parseOffsetLine,
     referenceAfter,
     referenceState,
+    blockAfter,
+    sentBlock,
     toolChangeBlocks,
     toolChangeProblems,
 } from '../web/lib/setter-reference.js';
@@ -208,4 +211,34 @@ test('M6: only CNCjs holding a paused program for M6 counts', () => {
     assert.equal(m6PauseOf('paused', { hold: true, holdReason: { err: true, msg: 'error:9' }, sent: 3 }), null);
     assert.equal(m6PauseOf('paused', { hold: false, holdReason: null, sent: 120 }), null);
     assert.equal(m6PauseOf('paused', null), null);
+});
+
+// What CNCjs shows for the block marked 'b1' (3 lines), as serialport:write/read.
+const write = (marker = 'b1') => ({ type: 'write', context: { [BLOCK_MARKER]: marker, source: 'feeder' } });
+const readLine = (line) => ({ type: 'read', line });
+const follow = (events) => events.reduce(blockAfter, sentBlock('b1', 3)).phase;
+
+test('a block ends on its last ack and an Idle report after it, not on the feeder', () => {
+    const acked = [write(), readLine('ok'), write(), readLine('ok'), write(), readLine('ok')];
+    // rapids: acked while still moving
+    assert.equal(follow([...acked, readLine('<Run|MPos:-200.000,-100.000,-5.000|FS:0,0>')]), 'moving');
+    assert.equal(follow([...acked, readLine('<Run|MPos:-200.000,-100.000,-5.000|FS:0,0>'), { type: 'state', activeState: 'Idle' }]), 'done');
+    assert.equal(follow([...acked, readLine('<Run|MPos:0,0,0>'), readLine('<Idle|MPos:-531.006,-150.781,-85.000|FS:0,0>')]), 'done');
+    // already there when asked
+    assert.equal(follow([...acked, readLine('<Idle|MPos:-531.006,-150.781,-85.000|FS:0,0>')]), 'done');
+    // an Idle state CNCjs had before the report it asked for may predate the last line
+    assert.equal(follow([...acked, { type: 'state', activeState: 'Idle' }]), 'confirming');
+    assert.equal(follow([...acked, { type: 'state', activeState: 'Run' }, { type: 'state', activeState: 'Idle' }]), 'done');
+});
+
+test('a block waits for all its own lines before an ack counts', () => {
+    // acks of earlier lines, and of other widgets' or the console's lines
+    assert.equal(follow([write(), readLine('ok'), write(), readLine('ok')]), 'sent');
+    assert.equal(follow([write(), write('other'), write(), readLine('ok'), readLine('<Idle|MPos:0,0,0>')]), 'sent');
+    assert.equal(follow([write(), write(), write()]), 'written');
+    // $# replies before the ack, status reports before the ack
+    assert.equal(follow([write(), write(), write(), readLine('[G54:0,0,-1]'), readLine('<Idle|MPos:0,0,0>'), { type: 'state', activeState: 'Idle' }]), 'written');
+    assert.equal(follow([write(), write(), write(), readLine('[G59.3:-1,1,0]'), readLine('ok')]), 'confirming');
+    // a write without CNCjs's context
+    assert.equal(blockAfter(sentBlock('b1', 1), { type: 'write', context: undefined }).phase, 'sent');
 });

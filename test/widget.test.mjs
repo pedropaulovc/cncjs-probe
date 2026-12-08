@@ -694,16 +694,52 @@ test('tool change mode previews the setter blocks and checks its settings togeth
     }
 });
 
+// Plays what CNCjs 1.11.5 shows while its feeder runs the widget's last block:
+// serialport:write for each line with the block's context, the controller's ack
+// as serialport:read, and the one feeder:status a status tick may catch (queue 0,
+// pending true once the last line is out). Its feeder never reports draining:
+// the last line's ack clears `pending` without marking a change.
+const cncjsFeeder = (page) => {
+    let block = null;
+    let next = 0;
+    const take = async () => {
+        const command = (await page.emitted()).filter((e) => e[0] === 'command' && e[2] === 'gcode').at(-1);
+        block = { lines: command[3], context: command[4] };
+        next = 0;
+    };
+    // writes the next line; `replies` come before its ack (or instead of it, with ack: false)
+    const step = async ({ replies = [], ack = true } = {}) => {
+        const line = block.lines[next];
+        next += 1;
+        await page.fire('serialport:write', `${line}\n`, { ...block.context, source: 'feeder' });
+        if (next === block.lines.length) await page.fire('feeder:status', { hold: false, holdReason: null, queue: 0, pending: true, changed: true });
+        for (const reply of replies) await page.fire('serialport:read', reply);
+        if (ack) await page.fire('serialport:read', 'ok');
+        return line;
+    };
+    const through = async (count) => {
+        while (next < count) await step();
+    };
+    return { take, step, through, total: () => block.lines.length };
+};
+
+const statusReports = async (page) => (await page.emitted()).filter((e) => e[0] === 'command' && e[2] === 'statusreport').length;
+
 const toolChangeSetup = async () => {
     const page = await embedded();
     await page.w.getByRole('button', { name: 'Tool change', exact: true }).click();
+    const feeder = cncjsFeeder(page);
     return {
         ...page,
+        feeder,
         button: (name) => page.w.getByRole('button', { name, exact: true }),
-        busy: () => page.fire('feeder:status', { hold: false, queue: 12, pending: true }),
-        idle: () => page.fire('feeder:status', { hold: false, queue: 0, pending: false }),
         reply: async (...lines) => {
             for (const line of lines) await page.fire('serialport:read', line);
+        },
+        // clicks a button and lets CNCjs's feeder write and ack its block up to the last line
+        start: async (name) => {
+            await page.w.getByRole('button', { name, exact: true }).click();
+            await feeder.take();
         },
         prompt: () => page.w.locator('#tc-prompt-text').innerText(),
         message: () => page.w.locator('#message').innerText(),
@@ -711,25 +747,34 @@ const toolChangeSetup = async () => {
 };
 
 test('embedded in CNCjs, the setter press test asks for the plunger and tells the setter from the probe', async () => {
-    const { ctx, w, fire, errors, button, busy, idle, prompt, message } = await toolChangeSetup();
+    const page = await toolChangeSetup();
+    const { ctx, w, fire, errors, feeder, start, prompt, message, reply } = page;
     try {
-        await button('Setter press test').click();
+        await start('Setter press test');
         assert.match(await prompt(), /^Press the setter plunger now/);
         assert.equal(await w.locator('#tc-touch').getAttribute('data-touch'), 'none');
-        await busy();
+        // up to the creep, which runs until a touch
+        await feeder.through(3);
+        assert.equal(await feeder.step({ ack: false }), 'G91 G38.2 Z5 F10');
         // a bumped 3D probe also stops the creep
-        await fire('controller:state', 'Grbl', grblState({ pinState: 'P' }));
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'P', activeState: 'Run' }));
         assert.equal(await prompt(), 'That was the 3D probe, not the setter.');
         await fire('controller:state', 'Grbl', grblState());
-        await idle();
+        await reply('ok');
+        await feeder.step();
+        await reply('<Idle|MPos:-100.000,-50.000,-9.000|FS:0,0|Pn:>');
         assert.match(await message(), /^The 3D probe stopped Z, not the setter/);
-        await button('Setter press test').click();
-        await busy();
-        await fire('controller:state', 'Grbl', grblState({ pinState: 'T' }));
+
+        await start('Setter press test');
+        await feeder.through(3);
+        await feeder.step({ ack: false });
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T', activeState: 'Run' }));
         assert.equal(await prompt(), 'Setter triggered.');
         assert.match(await w.locator('#tc-touch').innerText(), /Toolsetter/);
         await fire('controller:state', 'Grbl', grblState());
-        await idle();
+        await reply('ok');
+        await feeder.step();
+        await reply('<Idle|MPos:-100.000,-50.000,-9.000|FS:0,0|Pn:>');
         assert.equal(await message(), 'Setter press test passed: the toolsetter stopped Z.');
         assert.equal(await w.locator('#tc-prompt').isVisible(), false);
         assert.deepEqual(errors, []);
@@ -739,10 +784,11 @@ test('embedded in CNCjs, the setter press test asks for the plunger and tells th
 });
 
 test('embedded in CNCjs, a program paused at M6 resumes only after a measurement with the reference OK', async () => {
-    const { ctx, w, fire, emitted, errors, button, busy, idle, reply, prompt, message } = await toolChangeSetup();
+    const page = await toolChangeSetup();
+    const { ctx, w, fire, emitted, errors, button, feeder, start, reply, prompt, message } = page;
     try {
         await fire('workflow:state', 'paused');
-        await fire('sender:status', { hold: true, holdReason: { data: 'M6', msg: 'M6 T2' }, sent: 120, total: 900, received: 119 });
+        await fire('sender:status', { hold: true, holdReason: { data: 'M6', msg: 'M6 T2' }, sent: 120, total: 900, received: 120 });
         await w.getByRole('heading', { name: 'Program paused at M6 (M6 T2)' }).waitFor();
         const resume = button('Resume program');
         assert.equal(await resume.isDisabled(), true);
@@ -751,34 +797,46 @@ test('embedded in CNCjs, a program paused at M6 resumes only after a measurement
         assert.equal(await button('Setter reference with current tool').isDisabled(), true);
         assert.equal(await button('Measure tool').count(), 1);
 
-        await button('Status').click();
-        await busy();
-        await reply('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]', '[TLO:0.000]', 'ok');
-        await idle();
+        await start('Status');
+        await feeder.through(feeder.total() - 1);
+        await feeder.step({ replies: ['[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]', '[TLO:0.000]'] });
+        await reply('<Idle|MPos:-100.000,-50.000,-5.000|FS:0,0>');
         assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'ok');
         assert.equal(await w.locator('#tc-r').innerText(), '-30.644');
 
-        await button('Go to tool change').click();
-        await busy();
-        await idle();
+        // the live bug: Go's rapids are all acked while the machine still moves,
+        // and CNCjs never reports its feeder drained
+        await start('Go to tool change');
+        assert.equal(await prompt(), 'Moving to the tool change position.');
+        const asked = await statusReports(page);
+        await feeder.through(feeder.total());
+        // the last ack asks for a status report
+        assert.equal(await statusReports(page), asked + 1);
+        assert.equal(await prompt(), 'Moving to the tool change position.');
+        await reply('<Run|MPos:-531.006,-150.781,-40.000|FS:0,0>');
+        await fire('controller:state', 'Grbl', grblState({ activeState: 'Run' }));
+        assert.equal(await w.getByRole('button', { name: 'Stop', exact: true }).isVisible(), true);
+        await fire('controller:state', 'Grbl', grblState());
         assert.equal(await prompt(), 'Swap the tool, then Measure.');
+        assert.equal(await w.getByRole('button', { name: 'Stop', exact: true }).isVisible(), false);
+        assert.equal(await button('Measure tool').isDisabled(), false);
         assert.equal(await resume.isDisabled(), true);
 
         // the interlock stops Measure
-        await button('Measure tool').click();
-        await busy();
-        await reply('ALARM:5 (Probe fail)');
+        await start('Measure tool');
+        await feeder.through(4);
+        assert.equal(await feeder.step({ replies: ['ALARM:5 (Probe fail)'], ack: false }), 'G91 G38.2 Z0.1 F10');
         await fire('controller:state', 'Grbl', grblState({ activeState: 'Alarm' }));
-        await idle();
         assert.match(await message(), /Measure tool did not finish\. ALARM 5 right after the interlock/);
         await fire('controller:state', 'Grbl', grblState());
         assert.equal(await resume.isDisabled(), true);
 
-        await button('Measure tool').click();
-        await busy();
+        await start('Measure tool');
         assert.equal(await prompt(), 'Measuring the tool on the setter.');
-        await reply('[G54:0.000,0.000,-165.500]', '[G59.3:-165.500,1.000,-30.644]', 'ok');
-        await idle();
+        await feeder.through(feeder.total() - 1);
+        await feeder.step({ replies: ['[G54:0.000,0.000,-165.500]', '[G59.3:-165.500,1.000,-30.644]', '[TLO:0.000]'] });
+        assert.equal(await resume.isDisabled(), true);
+        await reply('<Idle|MPos:-531.006,-150.781,-5.000|FS:0,0>');
         assert.equal(await resume.isDisabled(), false);
         assert.equal(await w.locator('#tc-before').innerText(), '-180.594');
         assert.equal(await w.locator('#tc-after').innerText(), '-165.500');
@@ -794,6 +852,25 @@ test('embedded in CNCjs, a program paused at M6 resumes only after a measurement
         assert.ok(sent.some((e) => e[2] === 'gcode' && e[3].includes('o100 if [[#5381 NE #5223] OR [#5382 NE 1]]')));
         await fire('workflow:state', 'running');
         assert.equal(await w.locator('#tc-m6').isVisible(), false);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, a routine whose last feeder:status says pending lets the next one start once acked', async () => {
+    const { ctx, w, fire, errors } = await embedded();
+    try {
+        const probe = w.getByRole('button', { name: 'Probe', exact: true });
+        // a tick caught the last line in flight; its ack drains the feeder silently
+        await fire('feeder:status', { hold: false, holdReason: null, queue: 3, pending: true, changed: true });
+        await fire('serialport:read', 'ok');
+        assert.equal(await probe.isDisabled(), true);
+        await fire('feeder:status', { hold: false, holdReason: null, queue: 0, pending: true, changed: true });
+        assert.equal(await probe.isDisabled(), true);
+        await fire('serialport:read', 'ok');
+        assert.equal(await probe.isDisabled(), false);
+        assert.equal(await w.getByRole('button', { name: 'Stop', exact: true }).isVisible(), false);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();

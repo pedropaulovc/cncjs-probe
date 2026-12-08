@@ -121,6 +121,55 @@ export const TOOL_CHANGE_LABELS = {
     tapGateFeed: 'Tap gate feed',
 };
 
+// ---------- following a sent block to its end ----------
+//
+// CNCjs's feeder is no measure of a block's end: it writes the next line as soon
+// as the controller acks the last one, and Grbl acks a move once it is planned,
+// so a block of rapids drains within a status tick (feeder:status, sent every
+// 250 ms and only on change, may never show it busy) while the machine is still
+// moving. Instead the widget tags the block's feeder context with a marker and:
+// sent -> written (CNCjs reported writing every line, serialport:write carrying
+// the marker) -> confirming (the next `ok`, the ack of the last line; the page
+// then asks for a status report) -> moving (a report after the ack is not Idle)
+// -> done (Idle). A report after the ack that is already Idle is done at once.
+// Every serialport:read after the ack was read from the controller after it, so
+// the status it reports is the machine's state after the last line.
+export const BLOCK_SENT = 'sent';
+export const BLOCK_WRITTEN = 'written';
+export const BLOCK_CONFIRMING = 'confirming';
+export const BLOCK_MOVING = 'moving';
+export const BLOCK_DONE = 'done';
+
+// The key a block's context carries (CNCjs hands it back in serialport:write).
+export const BLOCK_MARKER = 'cncjsProbeBlock';
+
+export const sentBlock = (marker, lines) => ({ marker, lines, written: 0, phase: BLOCK_SENT });
+
+// A raw Grbl status report, `<Idle|MPos:…>` (1.1) or `<Idle,MPos:…>` (0.9) -> its state.
+const STATUS_REPORT = /^<([A-Za-z]+)[|,:>]/;
+
+// event: { type: 'write', context } for serialport:write; { type: 'read', line } for
+// serialport:read; { type: 'state', activeState } for controller:state.
+export const blockAfter = (block, event) => {
+    if (event.type === 'write' && block.phase === BLOCK_SENT && event.context?.[BLOCK_MARKER] === block.marker) {
+        const written = block.written + 1;
+        return { ...block, written, phase: written >= block.lines ? BLOCK_WRITTEN : BLOCK_SENT };
+    }
+    if (event.type === 'read' && block.phase === BLOCK_WRITTEN && /^ok\b/i.test(event.line)) {
+        return { ...block, phase: BLOCK_CONFIRMING };
+    }
+    if (event.type === 'read' && [BLOCK_CONFIRMING, BLOCK_MOVING].includes(block.phase)) {
+        const report = STATUS_REPORT.exec(event.line);
+        if (report) return { ...block, phase: report[1] === 'Idle' ? BLOCK_DONE : BLOCK_MOVING };
+    }
+    if (event.type === 'state' && [BLOCK_CONFIRMING, BLOCK_MOVING].includes(block.phase)) {
+        // an Idle that CNCjs emits before the report asked for may predate the ack
+        if (block.phase === BLOCK_MOVING && event.activeState === 'Idle') return { ...block, phase: BLOCK_DONE };
+        if (event.activeState && event.activeState !== 'Idle') return { ...block, phase: BLOCK_MOVING };
+    }
+    return block;
+};
+
 // ---------- the controller's $# reply ----------
 
 // Grbl reports `[G54:x,y,z]`, `[G59.3:x,y,z]` and `[TLO:z]` (FluidNC: `[TLO:x,y,z]`),

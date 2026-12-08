@@ -34,12 +34,16 @@ import { setControllerSettings, setMachinePosition } from './lib/machine-store.j
 import { TOUCH_BOTH, TOUCH_LABELS, TOUCH_NONE, TOUCH_PROBE, TOUCH_TOOLSETTER, connectivityAfter, touchFromPinState } from './lib/touch.js';
 import { embeddingOf, joinPort } from './lib/cncjs.js';
 import {
+    BLOCK_CONFIRMING,
+    BLOCK_DONE,
+    BLOCK_MARKER,
     DEFAULT_Z_TRAVEL,
     M6_MEASURED,
     M6_PARKED,
     M6_PAUSED,
     REFERENCE_UNKNOWN,
     TOOL_CHANGE_LABELS,
+    blockAfter,
     canResume,
     emptyReference,
     initialM6,
@@ -48,6 +52,7 @@ import {
     m6PauseOf,
     referenceAfter,
     referenceState,
+    sentBlock,
     toolChangeBlocks,
     toolChangeProblems,
 } from './lib/setter-reference.js';
@@ -78,6 +83,7 @@ const NO_MACHINE = {
     activeState: null,
     workflowState: null,
     feeder: 'idle', // 'idle' | 'busy'
+    feederQueue: 0, // lines still queued at the last feeder:status
     sender: null, // CNCjs's sender:status: a program's progress and hold reason
     modalUnits: undefined,
     distance: undefined,
@@ -92,11 +98,12 @@ let link = null;
 // run: 'closed' | 'open'; connectivity: 'waiting' | 'confirmed'; toolLength: 'ready' | 'started' | 'probed'
 // tlPending follows the last sent tool length step through CNCjs's feeder:
 // 'none' | 'start-sent' | 'start-running' | 'probe-sent' | 'probe-running'.
-// Tool change: tcAction is the block being followed through the feeder ('none' or
-// a TC_ACTIONS id), tcPhase 'none' | 'sent' | 'running' | 'touched' | 'wrong'
-// (a tap gate saw the input it waits for, or the other one), tcDone the last block
-// that finished; tcSent what the reference said when it was sent; tcResult the
-// last measurement; reference the controller's last $#; m6 a program held at M6.
+// Tool change: tcAction is the block being followed ('none' or a TC_ACTIONS id),
+// tcBlock how far it got (setter-reference.js blockAfter), tcGate 'none' |
+// 'waiting' | 'touched' | 'wrong' (a tap gate saw the input it waits for, or the
+// other one), tcDone the last block that finished; tcSent what the reference said
+// when it was sent; tcResult the last measurement; reference the controller's
+// last $#; m6 a program held at M6.
 const ui = {
     run: 'closed',
     connectivity: 'waiting',
@@ -104,7 +111,8 @@ const ui = {
     tlPending: 'none',
     message: null,
     tcAction: 'none',
-    tcPhase: 'none',
+    tcBlock: null,
+    tcGate: 'none',
     tcDone: 'none',
     tcSent: { reads: 0, g54z: null },
     tcResult: null,
@@ -451,7 +459,7 @@ const TC_ACTIONS = {
 };
 
 const SWAP_PROMPT = 'Swap the tool, then Measure.';
-// What the operator does while a block runs, by action and tcPhase.
+// What the operator does while a block runs, by action and tcGate.
 const TC_PROMPTS = {
     pressTest: {
         sent: 'Press the setter plunger now. Z creeps up for about 30 s; no press = ALARM 5.',
@@ -471,8 +479,8 @@ const TC_PROMPTS = {
 const tcPrompt = () => {
     if (ui.tcAction !== 'none') {
         const prompts = TC_PROMPTS[ui.tcAction] ?? {};
-        if (ui.tcPhase === 'wrong') return prompts.wrong ?? prompts.touched ?? prompts.sent ?? null;
-        if (ui.tcPhase === 'touched') return prompts.touched ?? prompts.sent ?? null;
+        if (ui.tcGate === 'wrong') return prompts.wrong ?? prompts.touched ?? prompts.sent ?? null;
+        if (ui.tcGate === 'touched') return prompts.touched ?? prompts.sent ?? null;
         return prompts.sent ?? null;
     }
     if (ui.tcDone === 'go' || ui.m6.state === M6_PARKED) return SWAP_PROMPT;
@@ -596,7 +604,8 @@ function render() {
 
     const zero = zeroRoutine(settings, routineMachine());
     $('probe-open').disabled = !clickable() || Boolean(zero.reason);
-    $('stop').hidden = machine.feeder !== 'busy';
+    // the feeder drains long before a block of rapids ends, so Stop also stays while one is followed
+    $('stop').hidden = machine.feeder !== 'busy' && ui.tcAction === 'none';
     renderRunPanel(command);
 
     const toolLength = toolLengthRoutine(settings);
@@ -755,6 +764,14 @@ function followToolLengthFeed(feeder) {
     if (feeder === 'idle' && ui.tlPending.endsWith('-running')) ui.tlPending = 'none';
 }
 
+// CNCjs's feeder writes its last line and, on that line's ack, clears `pending`
+// without marking a change, so no feeder:status says it drained: the last one
+// says queue 0, pending true, and stays. Once the queue is empty, the next ack or
+// error CNCjs shows is the last line's (it acks, then calls feeder.next(), which
+// goes idle). CNCjs only shows acks outside a running program.
+const FEEDER_ACK = /^(ok|error:)/i;
+const feederDrainedBy = (line) => machine.feeder === 'busy' && machine.feederQueue === 0 && FEEDER_ACK.test(line);
+
 // What a tool change alarm most likely means, by the block that raised it.
 const TC_ALARM_HINTS = {
     pressTest: 'ALARM 5 means the setter did not respond: do not measure tools until it is fixed.',
@@ -771,7 +788,8 @@ function abortToolChangeStep(why, kind) {
     if (ui.tcAction === 'none') return false;
     const action = ui.tcAction;
     ui.tcAction = 'none';
-    ui.tcPhase = 'none';
+    ui.tcBlock = null;
+    ui.tcGate = 'none';
     ui.tcDone = 'none';
     const hint = kind === 'alarm' ? TC_ALARM_HINTS[action] : null;
     const after = kind === 'alarm' || kind === 'error' ? 'Unlock if needed, then run Status before any jog, MDI line or other step.' : null;
@@ -779,37 +797,44 @@ function abortToolChangeStep(why, kind) {
     return true;
 }
 
-// A sent block is running once the feeder is busy with it and done when it drains.
-function followToolChangeFeed(feeder) {
-    if (ui.tcAction === 'none') return;
-    if (feeder === 'busy' && ui.tcPhase === 'sent') ui.tcPhase = 'running';
-    if (feeder === 'idle' && ui.tcPhase !== 'sent') finishToolChangeStep();
+// Moves the block on from a CNCjs event (see blockAfter). Once the last line is
+// acked it asks for a status report, which CNCjs then shows as a serialport:read.
+// Returns whether the block moved on.
+function followToolChangeBlock(event) {
+    if (ui.tcAction === 'none') return false;
+    const before = ui.tcBlock;
+    ui.tcBlock = blockAfter(ui.tcBlock, event);
+    if (ui.tcBlock === before) return false;
+    if (ui.tcBlock.phase === BLOCK_CONFIRMING && before.phase !== BLOCK_CONFIRMING) link?.command('statusreport');
+    if (ui.tcBlock.phase === BLOCK_DONE) finishToolChangeStep();
+    return true;
 }
 
 // A tap gate block: the first touch seen says which input fired. CNCjs reports
 // status about every 250 ms, so a quick tap may not be seen at all.
 function followToolChangeTouch(touch) {
     const gate = TC_ACTIONS[ui.tcAction]?.gate;
-    if (!gate || !['sent', 'running'].includes(ui.tcPhase) || touch === TOUCH_NONE) return;
-    ui.tcPhase = touch === gate || touch === TOUCH_BOTH ? 'touched' : 'wrong';
+    if (!gate || ui.tcGate !== 'waiting' || touch === TOUCH_NONE) return;
+    ui.tcGate = touch === gate || touch === TOUCH_BOTH ? 'touched' : 'wrong';
 }
 
 function finishToolChangeStep() {
     const action = ui.tcAction;
-    const phase = ui.tcPhase;
+    const gate = ui.tcGate;
     // a $# reply read after the block was sent
     const fresh = ui.reference.reads > ui.tcSent.reads;
     const reference = fresh ? referenceState(ui.reference) : REFERENCE_UNKNOWN;
     ui.tcAction = 'none';
-    ui.tcPhase = 'none';
+    ui.tcBlock = null;
+    ui.tcGate = 'none';
     ui.tcDone = action;
     ui.m6 = m6After(ui.m6, { type: 'done', action, reference });
     if (action === 'measure' && fresh) ui.tcResult = { before: ui.tcSent.g54z, after: ui.reference.g54?.[2] ?? null };
     const unread = fresh ? '' : ' No $# reply was seen;';
     const notOk = `${unread} the reference reads ${reference}: check the $# lines in the console.`;
-    if (action === 'pressTest' && phase === 'touched') say('Setter press test passed: the toolsetter stopped Z.', 'success');
-    if (action === 'pressTest' && phase === 'wrong') say('The 3D probe stopped Z, not the setter, so the setter is not proven. Run the press test again pressing only the setter plunger.', 'warning');
-    if (action === 'pressTest' && !['touched', 'wrong'].includes(phase)) {
+    if (action === 'pressTest' && gate === 'touched') say('Setter press test passed: the toolsetter stopped Z.', 'success');
+    if (action === 'pressTest' && gate === 'wrong') say('The 3D probe stopped Z, not the setter, so the setter is not proven. Run the press test again pressing only the setter plunger.', 'warning');
+    if (action === 'pressTest' && gate === 'waiting') {
         say('The press test ended without an alarm, but the widget did not see which input fired (it sees status about every 250 ms). Check the console shows [PRB:…:1], and repeat it watching the indicator if unsure.', 'info');
     }
     if (action === 'zeroReference') say(reference === 'ok' ? 'Work Z0 and setter reference stored.' : `Z zero + setter reference finished, but${notOk}`, reference === 'ok' ? 'success' : 'warning');
@@ -819,11 +844,18 @@ function finishToolChangeStep() {
     if (action === 'go' || action === 'status') say(null);
 }
 
+let blocksSent = 0;
 const toolChangeStep = (id) => {
     const routine = toolChangeRoutine();
-    if (!tcEnabled(id, routine) || !send(routine.blocks[id])) return;
+    if (!tcEnabled(id, routine)) return;
+    // unique across widgets on the same port: each follows only its own block
+    blocksSent += 1;
+    const marker = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${blocksSent}`;
+    const lines = routine.blocks[id];
+    if (!send(lines, { [BLOCK_MARKER]: marker })) return;
     ui.tcAction = id;
-    ui.tcPhase = 'sent';
+    ui.tcBlock = sentBlock(marker, lines.length);
+    ui.tcGate = TC_ACTIONS[id].gate ? 'waiting' : 'none';
     ui.tcDone = 'none';
     ui.tcSent = { reads: ui.reference.reads, g54z: ui.reference.g54?.[2] ?? null };
     if (id === 'measure') ui.tcResult = null;
@@ -951,15 +983,27 @@ function onCncjs(name, ...args) {
         abortToolChangeStep('The machine went into alarm.', 'alarm');
         ui.m6 = m6After(ui.m6, { type: 'interrupted' });
     }
+    if (name === 'controller:state') followToolChangeBlock({ type: 'state', activeState: machine.activeState });
+    if (name === 'serialport:write') {
+        // every line written to the controller; only the followed block's matter
+        if (ui.tcAction === 'none' || !followToolChangeBlock({ type: 'write', context: args[1] })) return;
+    }
     if (name === 'serialport:read') {
-        // every controller line comes here: $# offsets, alarms, errors and the reset banner
+        // every controller line comes here: $# offsets, alarms, errors, the reset
+        // banner, acks and the status report a followed block asks for
         const line = String(args[0] ?? '').trim();
         const reference = referenceAfter(ui.reference, line, mmPerReportUnit());
         const fault = CONTROLLER_FAULT.test(line) && ui.tcAction !== 'none';
         const reset = RESET_BANNER.test(line);
-        if (reference === ui.reference && !fault && !reset) return;
+        const drained = feederDrainedBy(line);
+        if (reference === ui.reference && !fault && !reset && !drained && ui.tcAction === 'none') return;
         ui.reference = reference;
+        if (drained) {
+            machine = { ...machine, feeder: 'idle', feederQueue: 0 };
+            followToolLengthFeed(machine.feeder);
+        }
         if (fault) abortToolChangeStep(`The controller answered "${line}".`, /^ALARM/i.test(line) ? 'alarm' : 'error');
+        else followToolChangeBlock({ type: 'read', line });
         if (reset) {
             abortToolLengthStep('The controller was reset.');
             abortToolChangeStep('The controller was reset.', 'reset');
@@ -973,9 +1017,9 @@ function onCncjs(name, ...args) {
     }
     if (name === 'feeder:status') {
         const status = args[0] ?? {};
-        machine = { ...machine, feeder: status.queue > 0 || status.pending ? 'busy' : 'idle' };
+        const queue = Number(status.queue) || 0;
+        machine = { ...machine, feeder: queue > 0 || status.pending ? 'busy' : 'idle', feederQueue: queue };
         followToolLengthFeed(machine.feeder);
-        followToolChangeFeed(machine.feeder);
     }
     render();
 }
@@ -989,7 +1033,8 @@ function usePort(port) {
     ui.tlPending = 'none';
     // another machine: nothing read or measured on this one carries over
     ui.tcAction = 'none';
-    ui.tcPhase = 'none';
+    ui.tcBlock = null;
+    ui.tcGate = 'none';
     ui.tcDone = 'none';
     ui.tcResult = null;
     ui.reference = emptyReference();

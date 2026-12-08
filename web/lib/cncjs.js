@@ -57,8 +57,11 @@ const EVENTS = [
     'feeder:status',
     // a program held at an M6 (holdReason); see setter-reference.js
     'sender:status',
-    // the controller's startup banner (a reset), $# offsets, alarms and errors; see app.js
+    // the controller's startup banner (a reset), $# offsets, alarms and errors,
+    // acks and status reports; see app.js
     'serialport:read',
+    // lines written to the controller, with the feeder context that tags a block
+    'serialport:write',
 ];
 
 // Joins `port` and reports CNCjs events through onEvent(name, ...args) plus
