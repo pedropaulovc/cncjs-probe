@@ -1,7 +1,7 @@
 {
   "name": "cncjs-probe",
-  "version": "0.1.2",
-  "description": "Touch plate and tool length probing CNCjs custom widget, ported from gSender's Probe tool, that counts a FluidNC toolsetter (Pn:T) as a touch.",
+  "version": "0.2.0",
+  "description": "Touch plate, tool length and setter-reference tool change probing CNCjs custom widget, ported from gSender's Probe tool, that counts a FluidNC toolsetter (Pn:T) as a touch.",
   "keywords": [
     "cncjs",
     "cnc",
