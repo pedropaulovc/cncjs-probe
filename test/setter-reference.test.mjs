@@ -21,6 +21,7 @@ import {
     referenceState,
     blockAfter,
     sentBlock,
+    setterSearchLine,
     tapGateLine,
     tapGateSeconds,
     toolChangeBlocks,
@@ -239,6 +240,20 @@ test('the tap gate wait follows its distance and feed', () => {
     const { blocks } = toolChangeBlocks(DEFAULT_TOOL_CHANGE);
     assert.equal(tapGateLine(blocks.pressTest), 3);
     assert.equal(tapGateLine(blocks.zeroReference), 2);
+});
+
+test('the setter search is the downward G91 search, not the stock search or a tap gate', () => {
+    const { blocks } = toolChangeBlocks(DEFAULT_TOOL_CHANGE);
+    // Z zero probes the stock (absolute G38.2 Z-20) before it searches for the setter
+    assert.equal(blocks.zeroReference[4], 'G38.2 Z-20 F150');
+    assert.equal(setterSearchLine(blocks.zeroReference), 12);
+    assert.equal(blocks.zeroReference[12], 'G91 G38.2 Z-265 F800');
+    // Measure's interlock (G91 G38.2 Z0.1) comes first and is not it
+    assert.equal(setterSearchLine(blocks.measure), 9);
+    assert.equal(setterSearchLine(blocks.reference), blocks.reference.indexOf('G91 G38.2 Z-265 F800'));
+    assert.equal(setterSearchLine(blocks.check), 5);
+    // the press test's creep up and the blocks that move no probe search nothing
+    for (const id of ['pressTest', 'go', 'status']) assert.equal(setterSearchLine(blocks[id]), -1, id);
 });
 
 // What CNCjs shows for the block marked 'b1' (3 lines), as serialport:write/read.

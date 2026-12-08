@@ -1,32 +1,19 @@
 # cncjs-probe
 
-A [CNCjs](https://github.com/cncjs/cncjs) custom widget for zeroing with a touch
-plate and measuring tool length. It is a port of the Probe tool in
-[gSender](https://github.com/Sienci-Labs/gsender) by Sienci Labs: the same touch
-plates, routines and settings, and the same G-code, run by CNCjs instead.
+A [CNCjs](https://github.com/cncjs/cncjs) custom widget for a FluidNC router with
+a 3D probe and a fixed toolsetter:
 
-- Touch plates: Standard Block, AutoZero, Z Probe, 3D Probe and BitZero.
-- Routines: Z, XYZ, XY, X and Y (Z only for the Z Probe puck), from any of the
-  four stock corners, with tool diameter compensation (Auto and Tip for AutoZero
-  and BitZero).
-- Tool length: probes the current tool on a fixed sensor at a machine position
-  and stores the result in CNCjs as `global.toolchange.TOOL_OFFSET`, like
-  gSender's tool length wizard. It does not use a touch plate, so the plate
-  selector and plate settings are hidden in that mode; to set work Z from a
-  plate, use Zero's Z routine with your plate selected.
-- Tool change: a setter-reference workflow for FluidNC that keeps work Z0 right
-  across tool changes, including a program paused at `M6`. See
-  [Tool change](#tool-change-setter-reference) below.
-- The G-code that will run is shown before you start it. Routines run in the
-  machine's units (G20 or G21), and settings are kept in the browser.
+- **Tool change**: a setter-reference workflow that keeps work Z0 right across
+  tool changes, including a program paused at `M6`. See
+  [Tool change](#tool-change-setter-reference).
+- **Zero**: sets work X and Y with the 3D probe on a stock corner or edge (XY,
+  X or Y), from the trigger the controller latched. The moves are those of the
+  3D probe routines in [gSender](https://github.com/Sienci-Labs/gsender)'s Probe
+  tool by Sienci Labs.
 
-## Toolsetter touches count
-
-gSender reads only the probe input (`Pn:P`) when it checks that the circuit is
-connected, so on a FluidNC machine with a toolsetter (`Pn:T`) its connection
-test never passes, although `G38.2` stops on either input. In this widget either
-input is a touch. The indicator says which one fired ("Probe" or "Toolsetter"),
-and a toolsetter touch passes the connection test.
+A touch indicator at the top says which input reads touched: **Probe** (the 3D
+probe, `Pn:P`) or **Toolsetter** (`Pn:T`). Settings are kept in the browser, and
+**Show G-code** shows what the active mode sends.
 
 ## Install
 
@@ -36,29 +23,19 @@ cncjs --mount /probe:node_modules/cncjs-probe/web
 ```
 
 In CNCjs, add a **Custom Widget** and set its URL to `/probe/`. Open a port and
-the widget follows that machine. It works with CNCjs's Grbl controller (Grbl,
-grblHAL and FluidNC).
+the widget follows that machine, through CNCjs's Grbl controller. Both modes
+send G-code with controller-side `#` parameters (`#5061`-`#5063`, `#5223`,
+`#5381`-`#5383`) and expressions, as FluidNC 4.x has; plain Grbl 1.1 rejects
+them.
 
 Opened on its own (any static server on the `web` directory), the page only
 previews the G-code.
 
-The widget reads `$13` (report inches), `$22` (homing), `$27` (homing pull-off)
-and `$132` (Z max travel) from CNCjs's copy of the controller settings. FluidNC
-4.x reports them in `$$`; FluidNC 3.x reports none of them. On a controller that
-does not report `$132`, fill in **Settings → Z max travel ($132)** to use tool
-length; without `$22` the Z probe distance is not limited by soft limits, and
-without `$13` positions are taken as mm.
-
-Tool length travels between sensor and work at **Safe Z**, a machine Z in mm
-(default -10, gSender's metric value). It must be at least 2 mm above the
-sensor Z. With **Machine Z range** on **Grbl** (the default) and homing on
-(`$22` bit 0, so grblHAL's `3`/`5`/`7` count), machine Z runs from `-$132` up to
-0. Safe Z must then stay inside Z travel and the homing pull-off (`$27`, or 1 mm
-when unreported) away from the Z switch: below Z0 when Z homes up (the default),
-above `-$132` when `$23` says it homes down. A sensor Z that leaves no room for
-that is reported as a sensor problem. With homing off, or **Other** picked for a
-setup whose machine Z is positive (FluidNC with a positive `mpos_mm`), only the
-sensor clearance is checked, and a note next to the wizard buttons says so.
+The widget reads `$13` (report inches) and `$132` (Z max travel) from CNCjs's
+copy of the controller settings. FluidNC 4.x reports them in `$$`; FluidNC 3.x
+reports neither. On a controller that does not report `$132`, fill in
+**Settings → Z max travel ($132)** in Tool change mode; without it, Z travel is
+taken as 356 mm.
 
 ## Tool change (setter reference)
 
@@ -84,43 +61,72 @@ machine, with their comments removed:
 | Setter check | Three slow touches with the current tool; the PRB Z values in the console should agree within 0.01 mm. Changes no offsets. |
 | Status | No motion: restores `G21 G94 G90 G49`, cancels a probe motion mode and prints `$/probe` and `$#`. Run it after any alarm. |
 
+### Setter lock
+
+A setter that never triggers (stuck, or broken open) would let a setter search
+drive the tool into it at the search feed. So the four buttons that search for
+the setter (Z zero + setter reference, Setter reference with current tool,
+Measure tool and Setter check, including Measure in the M6 panel) stay off, with
+"Run the Setter press test first", until a **Setter press test** has passed in
+this page. Go to tool change, Status and the press test itself are always
+available. The Setup area shows **Setter: not verified**, **passed** or
+**failed**.
+
+- The press test passes when the widget sees the toolsetter stop Z, in a status
+  report during the creep or in the one it asks for once Z stopped.
+- It fails when the 3D probe stops Z instead, or when it ends in an alarm (ALARM
+  5: the setter did not respond).
+- The setter goes back to not verified when the page is loaded again, the
+  connection to CNCjs drops, the port is closed or opened again, the controller
+  is reset, a press test does not finish (Stop, an error line, a lost
+  connection), or a block that had already sent its setter search does not
+  finish (an alarm, Stop, an error line, a lost connection). A press test whose
+  touch the widget did not see leaves it not verified: run it again, holding the
+  plunger until Z stops.
+
+Nothing is stored: every page load needs one press.
+
+### While a block runs
+
 The safety logic stays in the controller's G-code: the interlock, the trigger
 height latched in `#5063`, and the tap gates (a slow `G38.2` creep up). CNCjs
 reports status about every 250 ms, so a page-side check could miss a quick tap.
 
-While a block runs the widget says what to do ("Tap the stylus now", "Press the
-setter plunger now", "Swap the tool, then Measure") next to the live touch
-indicator; the tap wait it states is worked out from the tap gate settings when
-the block is sent. If the toolsetter fires during Z zero's tap gate instead of
-the 3D probe, the widget stops the block (feed hold) before the stock search,
-since the probe is not proven. Only the gate counts as the tap: from its line
-being sent until the first status report after its ack, so Z zero's later
-setter touch is never taken for it. A step counts as done once the controller
-acked its last line and a status report after that reads Idle. Nothing else
-starts until then; a lost connection to CNCjs or a port opened again ends the
-step, saying so.
+The widget says what to do ("Tap the stylus now", "Press the setter plunger
+now", "Swap the tool, then Measure") next to the live touch indicator; the tap
+wait it states is worked out from the tap gate settings when the block is sent.
+If the toolsetter fires during Z zero's tap gate instead of the 3D probe, the
+widget stops the block (feed hold) before the stock search, since the probe is
+not proven. Only the gate counts as the tap: from its line being sent until the
+first status report after its ack, so Z zero's later setter touch is never taken
+for it. A step counts as done once the controller acked its last line and a
+status report after that reads Idle. Nothing else starts until then; a lost
+connection to CNCjs or a port opened again ends the step, saying so.
 
-The **Reference** panel reads the `$#` reply every block ends with (Status sends
-it too, and the widget reads `$#` by itself in Tool change mode once the machine
-is Idle with no program running or held at an M6, and the controller settings
-are in, after joining a port and after a Zero routine has run): work Z0 (G54 Z),
-R (G59.3 Z), the TLO and the state: **OK**,
-**Stale** (G59.3 X is not G54 Z, to 3 decimals: work Z0 was changed after the
-reference), **Missing** (G59.3 Y is not 1) or **Unknown** (not read yet). After
-Measure it shows the previous and new G54 Z and how much longer or shorter the
-new tool is. The panel only knows what `$#` said: a Z0 set from the Axes widget,
-the console or the pendant shows up at the next read, and Measure's interlock
-catches it in any case.
+### Reference panel
 
-**Settings**, in machine mm and mm/min: setter X/Y (-531.006, -150.781), travel
-Z (-5), swap Z (-85), setter search 265 mm at F800, stock search 20 mm at F150,
-slow touch F30 after a 2 mm back-off, tap gate 5 mm at F10. Values are checked
-as sent, rounded to 3 decimals. Travel and swap Z must lie in machine Z travel
-(0 down to `-$132`, or -356 when unreported and Z max travel is empty), travel Z
-at or below -0.1 (Measure's interlock moves 0.1 mm up from it), swap Z at or
-below travel Z, and the setter search must end inside Z travel; distances and
-feeds must be more than 0, the back-off less than the 5 mm slow touch, and the
-tap gate less than 12 mm (the press test creeps up from -12).
+The panel reads the `$#` reply every block ends with (Status sends it too, and
+the widget reads `$#` by itself in Tool change mode once the machine is Idle
+with no program running or held at an M6 and the controller settings are in,
+after joining a port and after a Zero routine has run): work Z0 (G54 Z), R
+(G59.3 Z), the TLO and the state: **OK**, **Stale** (G59.3 X is not G54 Z, to 3
+decimals: work Z0 was changed after the reference), **Missing** (G59.3 Y is not
+1) or **Unknown** (not read yet). After Measure it shows the previous and new
+G54 Z and how much longer or shorter the new tool is. The panel only knows what
+`$#` said: a Z0 set from the Axes widget, the console or the pendant shows up at
+the next read, and Measure's interlock catches it in any case.
+
+### Settings
+
+In machine mm and mm/min: setter X/Y (-531.006, -150.781), travel Z (-5), swap Z
+(-85), setter search 265 mm at F800, stock search 20 mm at F150, slow touch F30
+after a 2 mm back-off, tap gate 5 mm at F10. Values are checked as sent, rounded
+to 3 decimals. Travel and swap Z must lie in machine Z travel (0 down to
+`-$132`), travel Z at or below -0.1 (Measure's interlock moves 0.1 mm up from
+it), swap Z at or below travel Z, and the setter search must end inside Z
+travel; distances and feeds must be more than 0, the back-off less than the 5 mm
+slow touch, and the tap gate less than 12 mm (the press test creeps up from
+-12).
 
 ### M6 in a program
 
@@ -130,28 +136,109 @@ widget shows "Program paused at M6 (…)" with **Go to tool change**, **Measure
 tool** and **Resume program**. Resume program sends CNCjs's `gcode:resume`, the
 same command as the toolbar's Resume, and is only enabled once a Measure finished
 during this pause with the reference reading OK. Sending Go or Measure, a failed
-line, Stop, an alarm, a controller reset or a Zero or Tool length routine lock it
-again; a new `M6`, stopping the program or closing the port starts over. Z zero
-and Setter reference are off while a program is paused.
+line, Stop, an alarm, a controller reset or a Zero routine lock it again; a new
+`M6`, stopping the program or closing the port starts over. Z zero and Setter
+reference are off while a program is paused.
 
 CNCjs's own toolbar Resume stays available and is **not** gated by the widget:
 it resumes whether or not the new tool was measured.
 
-The macros leave the machine in `G0 G21 G90 G94 G49 G54`, spindle off, feed F30.
+The blocks leave the machine in `G0 G21 G90 G94 G49 G54`, spindle off, feed F30.
 The program must turn the spindle back on, set `G20` again if it is in inches,
 move XY before Z goes down, and give the first feed move an `F`.
 
+## Zero (3D probe XY)
+
+Pick **XY**, **X** or **Y** and the corner of the stock (bottom left, top left,
+top right or bottom right; for X or Y the corner says which edge and from which
+side). The picture shows where to put the probe. **Probe** opens a checklist;
+with **Connection test** on (the default), push the probe needle until the
+indicator turns green before **Start probe** is enabled. Probe touches set work
+X and/or Y from the trigger, compensated by the tip radius.
+
+The moves are gSender's (move beside the stock, fast search, back off, slow
+touch, and around the corner between X and Y), but the zero is not taken where
+the probe stopped: the controller stops a little past the trigger (0.106 mm
+after an F100 search on this machine). Each routine sets G54 from the trigger
+the controller latched, in machine coordinates: probing toward +X
+`G10 L2 P1 X[#5061 + R]`, toward -X `X[#5061 - R]`, and the same for Y with
+`#5062`, where R is half the effective tip diameter. That needs a controller
+that evaluates `#5061`/`#5062` in expressions, as FluidNC 4.x does. Z, G59.3
+and the tool length offset are left alone. Like Tool change, Zero works in G54:
+a routine starts with `G21 G94 G54` and ends in `G90 G0`, so the machine is
+left in G21 and G54 whatever it was in; set `G20` again afterwards if you work
+in inches.
+
+A setting that rounds to 0 as sent (3 decimals; the tip diameter is sent as a
+radius with 4), is not a number, or is 100000 or more is marked in Settings,
+and **Probe** stays off until it is fixed.
+
+Settings, in mm: **Effective tip diameter** (2.903), **XY retract** (10, how far
+it moves clear of the edge), **Fast find** and **Slow find** (150 and 30
+mm/min, the slow one the same as Tool change's slow touch) and **Retraction**
+(2).
+
+The effective tip diameter is what the ball acts as when the probe triggers: a
+little under its real size, because the stylus bends first, and by how much
+depends on the feed. Calibrate it at the **Slow find** feed, and calibrate again
+if you change that feed: on this machine the same zero read 0.006 mm narrower at
+F75 than at F30. The 2.903 default is this machine's WP-500 with its stock
+M4 × 30 stylus and φ3 ruby ball (it mics 3.007), at F30. To calibrate it, probe
+both outer faces of a part of known width W (a gauge block or a measured
+parallel) with **X**, from a left corner and from a right corner, and read the
+trigger X of each slow touch (the `[PRB:…]` line in the console, or
+`(print,X=#5061)`). The effective diameter is the span between the two triggers
+minus W: on a 24.130 mm gauge block the triggers averaged −268.973 and
+−241.940, so 27.033 − 24.130 = 2.903. To check, zero X on the left face and
+touch the right face: work X should read W within 0.01 mm.
+
+Z is not zeroed here: use Tool change's **Z zero + setter reference**, which sets
+work Z0 with the 3D probe and stores the setter reference in one go.
+
+## Touched at rest
+
+When the machine is Idle with nothing running and an input reads touched for
+more than one status report, a note says so: "Toolsetter reads touched at rest:
+setter unplugged or its wire broken", "3D probe reads touched at rest: stylus
+deflected or resting on something", or both. Either way every probe move will
+refuse to start (ALARM 4), because FluidNC ORs the two inputs. The note does not
+block anything.
+
+## If one device is out of service
+
+**3D probe broken or missing.** Tool changes keep working with the stored
+reference, because Measure only needs the setter. To set a new Z0 without the
+probe, zero Z with a cutter (paper test, then the Axes widget's Z0) and click
+**Setter reference with current tool** with that same cutter still in. XY
+probing is not available.
+
+**Toolsetter unplugged or its wire broken.** It is normally closed, so it reads
+as touched (`T`). FluidNC ORs the two inputs, so every probe move, 3D probe XY
+included, refuses to start with ALARM 4. That is deliberate: it fails safe. To
+probe XY with the 3D probe anyway, put a normally-closed shunt or parking plug in
+the setter jack. Z cannot be zeroed in the widget then (Z zero + setter
+reference needs the setter): set Z0 by hand for each tool, and tool measurement
+waits until the setter works.
+
+**Setter that never triggers (stuck).** The daily Setter press test catches it
+(ALARM 5), and the setter lock keeps the buttons that search for the setter off
+until it passes a press test. Meanwhile:
+
+- XY with the 3D probe still works.
+- Set Z0 by hand with the cutter (paper test, then Z0), again after every tool
+  change.
+- A Z0 set with the 3D probe only holds for the probe tip, not for a cutter.
+
 ## Safety
 
-Probing moves the machine. Check the G-code preview, the selected corner and the
-touch plate position before you start, keep a hand near the e-stop, and run the
-first probe of a new setup slowly and well above the stock. The connection test
-(on by default) makes you touch the plate to the tool before a routine can
-start. **Stop** clears the remaining routine and puts the machine in feed hold;
-reset or resume it from CNCjs.
+Probing moves the machine. Check the G-code (Show G-code), the selected corner
+and the probe position before you start, keep a hand near the e-stop, and run
+the first probe of a new setup slowly and well clear of the stock. **Stop**
+clears the remaining routine and puts the machine in feed hold; reset or resume
+it from CNCjs.
 
 ## License
 
-GNU General Public License v3.0; see [LICENSE](LICENSE). The probing routines,
-settings and images come from gSender, Copyright (C) Sienci Labs Inc., under the
+GNU General Public License v3.0; see [LICENSE](LICENSE). The 3D probe routines'
+moves, settings and images come from gSender, Copyright (C) Sienci Labs Inc., under the
 same license; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

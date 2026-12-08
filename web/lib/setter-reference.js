@@ -82,6 +82,9 @@ export const tapGateSeconds = (tc) => Math.round((tc.tapGate / tc.tapGateFeed) *
 // Index of a block's tap gate (a G38.2 creep up), or -1.
 export const tapGateLine = (lines) => lines.findIndex((line) => /^G91 G38\.2 Z\d/.test(line));
 
+// Index of a block's setter search (a relative G38.2 down from the swap Z), or -1.
+export const setterSearchLine = (lines) => lines.findIndex((line) => /^G91 G38\.2 Z-/.test(line));
+
 // The blocks each action sends. -> { blocks: { [action]: lines } } or { reason }.
 export const toolChangeBlocks = (tc, zTravel = DEFAULT_Z_TRAVEL) => {
     const problems = Object.entries(toolChangeProblems(tc, zTravel));

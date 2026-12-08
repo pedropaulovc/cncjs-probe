@@ -38,6 +38,17 @@ export const touchFromPinState = (pinState) => {
     return TOUCH_NONE;
 };
 
+// A raw Grbl status report line (`<Idle|MPos:…|Pn:PT|…>`, 0.9's `<Idle,MPos:…>`)
+// -> its touch, or null for any other line. No `Pn:` field means nothing is touched.
+const STATUS_REPORT = /^<[A-Za-z]+[|,:>][^<>]*>$/;
+export const touchFromStatusLine = (line) => {
+    const text = String(line ?? '').trim();
+    if (!STATUS_REPORT.test(text)) {
+        return null;
+    }
+    return touchFromPinState(/\|Pn:([^|>]*)/.exec(text)?.[1] ?? '');
+};
+
 export const TOUCH_LABELS = {
     [TOUCH_NONE]: 'No touch',
     [TOUCH_PROBE]: 'Touch detected: Probe',
