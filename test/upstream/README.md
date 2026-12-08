@@ -19,9 +19,9 @@ package.
 | `src/app/src/lib/SoftLimits.js` | same |
 | `src/app/src/lib/units.ts` | same |
 | `src/app/src/constants/index.ts` | same |
-| `src/app/src/wizards/probeToolLength.tsx` | same |
 
-The test bundles them with esbuild and replaces only the gSender app modules
-they import that need a running app (`app/store`, `app/store/redux`,
-`app/lib/controller`, `app/lib/toolChangeUtils`, type-only definitions) with
-stubs from `test/stubs/`.
+The parity test compares the 3D probe's XY, X and Y routines, the unit
+conversions and the soft limits the widget keeps. It bundles these files with
+esbuild and replaces only the gSender modules they import that need a running
+app (`app/store/redux`, lib/units' `../store`, type-only definitions) with stubs
+from `test/stubs/`.

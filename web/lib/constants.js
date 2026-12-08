@@ -1,7 +1,6 @@
 /*
- * Ported from gSender:
- *   src/app/src/lib/constants.ts (touch plate and probe types)
- *   src/app/src/constants/index.ts (units, firmware and state names used by the Probe tool)
+ * Ported from gSender: src/app/src/constants/index.ts (units, firmware and
+ * state names used by the Probe tool)
  * https://github.com/Sienci-Labs/gsender/tree/e73082afb83ee2377ed2077537c45fec33efaba0/src/app/src
  * Copyright (C) 2021 Sienci Labs Inc.
  *
@@ -10,22 +9,10 @@
  * Public License as published by the Free Software Foundation, under version
  * 3 of the License. It is distributed WITHOUT ANY WARRANTY; see LICENSE.
  *
- * Modified: ported to JS (browser ES module); only the constants the Probe
- * tool uses are kept, and the two upstream files are merged into one.
+ * Modified: ported to JS (browser ES module); only the constants the 3D
+ * probe's routines use are kept.
  */
 
-// src/app/src/lib/constants.ts
-export const TOUCHPLATE_TYPE_STANDARD = 'Standard Block';
-export const TOUCHPLATE_TYPE_AUTOZERO = 'AutoZero';
-export const TOUCHPLATE_TYPE_ZERO = 'Z Probe';
-export const TOUCHPLATE_TYPE_3D = '3D Probe';
-export const TOUCHPLATE_TYPE_BITZERO = 'BitZero';
-
-export const PROBE_TYPE_AUTO = 'Auto';
-export const PROBE_TYPE_TIP = 'Tip';
-export const PROBE_TYPE_DIAMETER = 'Diameter';
-
-// src/app/src/constants/index.ts
 export const IMPERIAL_UNITS = 'in';
 export const METRIC_UNITS = 'mm';
 export const GRBL = 'Grbl';

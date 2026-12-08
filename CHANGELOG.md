@@ -4,7 +4,7 @@
 
 ## [0.2.0] - 2026-12-07
 
-- New **Tool change** mode, next to Zero and Tool length: the setter-reference
+- New **Tool change** mode, the first tab and the default: the setter-reference
   workflow for FluidNC 4.x. Work Z0 lives in G54 Z and the setter reference in
   G59.3 (X = copy of G54 Z, Y = 1 = stored, Z = R). Buttons for the setter
   press test, Z zero + setter reference (3D probe only), setter reference with
@@ -31,8 +31,33 @@
   panel with Go to tool change, Measure tool and **Resume program**. Resume
   program sends `gcode:resume` and is only enabled after a measurement in that
   pause with the reference OK; sending Go or Measure, a failed line, Stop, an
-  alarm, a reset or a Zero or Tool length routine lock it again. CNCjs's own
-  toolbar Resume is not gated.
+  alarm, a reset or a Zero routine lock it again. CNCjs's own toolbar Resume is
+  not gated.
+- Setter lock: Z zero + setter reference, Setter reference with current tool,
+  Measure tool (also in the M6 panel) and Setter check stay off, with "Run the
+  Setter press test first", until a Setter press test has passed in this page; a
+  stuck setter would otherwise let their setter search drive the tool into it.
+  The Setup area shows Setter: not verified, passed or failed. The press test
+  fails when the 3D probe stops Z or it ends in an alarm; a page load, the port
+  closing or opening again, a controller reset, or an alarm once a setter search
+  was sent make it not verified again. Nothing is stored between page loads.
+- A note when the machine is Idle with nothing running and an input reads
+  touched for more than one status report: the toolsetter (setter unplugged or
+  its wire broken) or the 3D probe (stylus deflected or resting on something).
+  Every probe move would refuse to start with ALARM 4.
+- Breaking: the widget is cut down to a 3D probe and a fixed toolsetter. Removed:
+  the Standard Block, AutoZero, Z Probe and BitZero touch plates with their
+  settings (thicknesses, the tool diameter list with Auto and Tip, the plate
+  selector); the 3D probe's Z and XYZ routines (Tool change's Z zero + setter
+  reference sets work Z0); the Tool length mode (gSender's tool length wizard
+  and `global.toolchange.*`); the
+  Preview units toggle (the preview without a machine assumes G21); and the
+  Probe Movement Speed, Z probe distance, final Z retract and Z offset settings,
+  which XY, X and Y do not use. Stored settings for them are dropped. **Zero**
+  keeps the 3D probe's XY, X and Y with the corner selector, and the G-code
+  matches gSender's as before.
+- Settings show only the active mode's fields, and the G-code preview sits in a
+  **Show G-code** section, collapsed by default.
 - Settings for the setter position, travel and swap Z, search distances and
   feeds, back-off and tap gate, in machine mm, checked together as sent (swap Z
   at or below travel Z, both inside Z travel, travel Z at or below -0.1 for the
@@ -45,8 +70,6 @@
   the widget could keep thinking the feeder was busy (CNCjs does not report the
   drain), leaving Stop shown and Probe disabled. The ack of the last line now
   counts as the feeder draining.
-- Fix: a Tool length Start or Probe answered with an `error:` line could count as
-  done once CNCjs's feeder drained; it now ends the step like Stop.
 
 ## [0.1.2] - 2026-11-20
 

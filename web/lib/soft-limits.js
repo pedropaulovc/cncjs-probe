@@ -10,7 +10,7 @@
  *
  * Modified: ported to a browser ES module; reads ./machine-store.js (filled
  * from CNCjs) instead of gSender's redux store, with its `get` in place of
- * lodash/get.
+ * lodash/get. getZUpTravel is left out: the routines kept here do not use it.
  */
 import * as reduxStore from './machine-store.js';
 
@@ -32,17 +32,6 @@ export function getZTravels() {
     const zMpos = Math.abs(Number(reduxStore.get(mpos, 'z', 0)));
 
     return [zMpos - OFFSET, zMaxTravel - zMpos - OFFSET];
-}
-
-/**
- * Calculates the Z-axis travel distance based on the given requested distance,
- * ensuring it does not exceed the maximum allowable travel distance.
- *
- * @param {number} requestedDistance - The distance requested for Z-axis travel.
- * @return {number} The calculated Z-axis travel distance.
- */
-export function getZUpTravel(requestedDistance) {
-    return Math.min(getZTravels()[0], Number(requestedDistance));
 }
 
 /**

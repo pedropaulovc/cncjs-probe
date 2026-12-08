@@ -68,7 +68,7 @@ async function standalone() {
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
     await page.goto('http://widget.test/probe/');
-    await page.locator('#gcode').filter({ hasText: 'G38.2' }).waitFor();
+    await page.locator('#gcode').filter({ hasText: 'G38.2' }).waitFor({ state: 'attached' });
     return { ctx, page, errors };
 }
 
@@ -77,6 +77,9 @@ const grblState = ({ activeState = 'Idle', pinState = '', units = 'G21' } = {}) 
     status: { activeState, mpos: { x: '-100.000', y: '-50.000', z: '-10.000' }, wpos: { x: '0.000', y: '0.000', z: '5.000' }, ...(pinState ? { pinState } : {}) },
     parserstate: { modal: { motion: 'G0', wcs: 'G54', plane: 'G17', units, distance: 'G90', feedrate: 'G94', program: 'M0', spindle: 'M5', coolant: 'M9' }, tool: '0', feedrate: '1000', spindle: '0' },
 });
+
+// Opens in Zero: in Tool change the widget reads $# by itself on joining.
+const ZERO = { mode: 'zero' };
 
 // settings: what controller:settings reports (null: not reported yet); saved: the
 // widget's stored settings.
@@ -135,12 +138,10 @@ const assertSettingsMarker = async (frame) => {
     assert.equal((await summaryMarker(frame)).outline, 'solid');
 };
 
-// The tool length grid's select matches its inputs, not .form-control's 34 / 30 px.
+// The Settings grid's inputs are 26 px, not .form-control's 34 / 30 px.
 const assertFieldHeights = async (frame) => {
-    await frame.getByRole('button', { name: 'Tool length', exact: true }).click();
-    const height = (selector) => frame.locator(selector).evaluate((el) => el.getBoundingClientRect().height);
-    assert.equal(await height('#tl-safe'), 26);
-    assert.equal(await height('#tl-zrange'), 26);
+    const height = await frame.locator('#fields input').first().evaluate((el) => el.getBoundingClientRect().height);
+    assert.equal(height, 26);
 };
 
 test('the Settings summary shows a disclosure marker, and grid fields line up, with the stand-in styles and with CNCjs\'s Bootstrap', async () => {
@@ -164,138 +165,78 @@ test('the Settings summary shows a disclosure marker, and grid fields line up, w
     }
 });
 
-test('standalone, the page loads with a preview and Run disabled', async () => {
+test('standalone, the page opens on Tool change with the G-code collapsed, and Zero previews the 3D probe with Run disabled', async () => {
     const { ctx, page, errors } = await standalone();
     try {
-        assert.deepEqual(errors, []);
         assert.match(await page.locator('#status').innerText(), /Preview only/);
+        assert.deepEqual(await page.getByRole('group', { name: 'Mode' }).getByRole('button').allInnerTexts(), ['Tool change', 'Zero']);
+        assert.equal(await page.getByRole('button', { name: 'Tool change', exact: true }).getAttribute('aria-pressed'), 'true');
+        assert.equal(await page.locator('#code').evaluate((d) => d.open), false);
+        assert.equal(await page.locator('#gcode').isVisible(), false);
+        await page.getByText('Show G-code', { exact: true }).click();
+        assert.equal(await page.locator('#gcode').isVisible(), true);
+        await page.getByRole('button', { name: 'Zero', exact: true }).click();
         assert.equal(await page.getByRole('button', { name: 'Probe', exact: true }).isDisabled(), true);
         assert.equal(await page.getByTestId('touch-status').getAttribute('data-touch'), 'none');
-        assert.equal(await page.getByLabel('Touch plate').inputValue(), 'Standard Block');
         assert.equal(await page.getByLabel('Connection test').isChecked(), true);
-        const code = await page.locator('#gcode').innerText();
+        const code = await page.locator('#gcode').textContent();
         assert.match(code, /^; Initial Probe setup/);
+        assert.match(code, /\nG10 L20 P0 X0Y0\n/);
         assert.match(code, /\nG90$/);
-    } finally {
-        await ctx.close();
-    }
-});
-
-test('switching plate types shows that plate\'s routines and settings', async () => {
-    const { ctx, page, errors } = await standalone();
-    try {
-        await page.getByText('Settings', { exact: true }).click();
-        const routines = () => page.locator('#commands button').allInnerTexts();
-        const fields = () => page.locator('#fields label').allInnerTexts();
-        const expected = {
-            'Standard Block': { routines: ['Z', 'XYZ', 'XY', 'X', 'Y'], has: ['Block thickness (mm)', 'XY thickness (mm)', 'Final Z retract (mm)'], lacks: ['Puck thickness (mm)', 'Tip diameter (mm)'] },
-            'Z Probe': { routines: ['Z'], has: ['Puck thickness (mm)', 'Z probe distance (mm)'], lacks: ['Block thickness (mm)', 'XY thickness (mm)'] },
-            '3D Probe': { routines: ['Z', 'XYZ', 'XY', 'X', 'Y'], has: ['Tip diameter (mm)', 'Z offset (mm)', 'XY retract (mm)'], lacks: ['Block thickness (mm)'] },
-            AutoZero: { routines: ['Z', 'XYZ', 'XY', 'X', 'Y'], has: ['AutoZero thickness (mm)', 'Final Z retract (mm)'], lacks: ['Fast find (mm/min)', 'Z probe distance (mm)'] },
-            BitZero: { routines: ['Z', 'XYZ', 'XY', 'X', 'Y'], has: ['BitZero thickness (XYZ) (mm)', 'BitZero thickness (Z-only) (mm)'], lacks: ['Probe Movement Speed (mm/min)', 'Retraction (mm)'] },
-        };
-        for (const [plate, want] of Object.entries(expected)) {
-            await page.getByLabel('Touch plate').selectOption(plate);
-            assert.deepEqual(await routines(), want.routines, plate);
-            const shown = await fields();
-            for (const label of want.has) assert.ok(shown.includes(label), `${plate} should show ${label}: ${shown}`);
-            for (const label of want.lacks) assert.ok(!shown.includes(label), `${plate} should not show ${label}`);
-        }
-        // the corner is not asked for the Z Probe puck
-        await page.getByLabel('Touch plate').selectOption('Z Probe');
-        assert.equal(await page.locator('#corner-row').isHidden(), true);
-        // AutoZero offers Auto and Tip besides tool diameters on routines that use one
-        await page.getByLabel('Touch plate').selectOption('AutoZero');
-        await page.getByRole('button', { name: 'XYZ', exact: true }).click();
-        const options = await page.getByLabel('Tool diameter', { exact: true }).locator('option').allInnerTexts();
-        assert.deepEqual(options.slice(0, 2), ['Auto', 'Tip']);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
     }
 });
 
-test('the preview follows routine, corner, diameter, settings and units', async () => {
+test('Zero offers the 3D probe\'s XY, X and Y with their pictures, and each mode shows only its own settings', async () => {
     const { ctx, page, errors } = await standalone();
     try {
-        const code = () => page.locator('#gcode').innerText();
-        await page.getByRole('button', { name: 'XYZ', exact: true }).click();
-        assert.match(await code(), /G10 L20 P0 X0Y0Z0/);
+        await page.getByRole('button', { name: 'Zero', exact: true }).click();
+        await page.getByText('Settings', { exact: true }).click();
+        const fields = () => page.locator('#fields label').allInnerTexts();
+        const image = () => page.locator('#probe-image').getAttribute('src');
+        assert.deepEqual(await page.locator('#commands button').allInnerTexts(), ['XY', 'X', 'Y']);
+        assert.deepEqual(await fields(), ['Tip diameter (mm)', 'XY retract (mm)', 'Fast find (mm/min)', 'Slow find (mm/min)', 'Retraction (mm)']);
+        assert.match(await image(), /\/assets\/3D-XY\.gif$/);
+        await page.getByRole('button', { name: 'X', exact: true }).click();
+        assert.match(await image(), /\/assets\/3D-X\.gif$/);
+        await page.getByRole('button', { name: 'Y', exact: true }).click();
+        assert.match(await image(), /\/assets\/3D-Y\.gif$/);
+        assert.equal(await page.getByRole('group', { name: 'Corner' }).isVisible(), true);
+        assert.equal(await page.getByLabel('Connection test').isVisible(), true);
+
+        await page.getByRole('button', { name: 'Tool change', exact: true }).click();
+        assert.equal(await page.getByRole('group', { name: 'Probing routine' }).isVisible(), false);
+        assert.equal((await fields())[0], 'Z max travel ($132) (mm)');
+        assert.ok(!(await fields()).includes('Tip diameter (mm)'));
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('the preview follows routine, corner and settings, and they persist', async () => {
+    const { ctx, page, errors } = await standalone();
+    try {
+        const code = () => page.locator('#gcode').textContent();
+        await page.getByRole('button', { name: 'Zero', exact: true }).click();
+        assert.match(await code(), /G10 L20 P0 X0Y0/);
         assert.match(await code(), /%X_RETRACT_DIRECTION=-1/);
         await page.getByRole('button', { name: 'TR', exact: true }).click();
         assert.match(await code(), /%X_RETRACT_DIRECTION=1/);
-        await page.getByLabel('Tool diameter', { exact: true }).selectOption('3.175');
-        assert.match(await code(), /%X_THICKNESS=11.588/);
         await page.getByText('Settings', { exact: true }).click();
-        await page.getByLabel('Block thickness').fill('20');
-        assert.match(await code(), /%Z_THICKNESS=20/);
-        await page.getByRole('button', { name: 'inch', exact: true }).click();
-        assert.match(await code(), /^G21\n/);
-        assert.match(await code(), /G91 G20/);
-        assert.match(await code(), /%Z_THICKNESS=0.787/);
-        assert.equal(await page.getByLabel('Block thickness').inputValue(), '0.787');
+        await page.getByLabel('Tip diameter').fill('3');
+        assert.match(await code(), /%X_THICKNESS=1\.5\n/);
+        await page.getByRole('button', { name: 'X', exact: true }).click();
+        assert.match(await code(), /\nG10 L20 P0 X0\n/);
+        assert.doesNotMatch(await code(), /G38\.2 Y/);
         // settings persist across a reload
         await page.reload();
-        await page.locator('#gcode').filter({ hasText: 'G38.2' }).waitFor();
-        assert.match(await code(), /%Z_THICKNESS=0.787/);
-        assert.equal(await page.getByRole('button', { name: 'XYZ', exact: true }).getAttribute('aria-pressed'), 'true');
-        assert.deepEqual(errors, []);
-    } finally {
-        await ctx.close();
-    }
-});
-
-test('tool length mode previews gSender\'s wizard steps', async () => {
-    const { ctx, page, errors } = await standalone();
-    try {
-        await page.getByRole('button', { name: 'Tool length', exact: true }).click();
-        // the default sensor location is a placeholder
-        assert.match(await page.locator('#code-note').innerText(), /Set the sensor location first\. Jog the tool tip/);
-        assert.match(await page.locator('#tl-note').innerText(), /Set the sensor location first/);
-        await page.getByLabel('Sensor Z').fill('-30');
-        assert.match(await page.locator('#code-note').innerText(), /Z max travel/);
-        await page.getByText('Settings', { exact: true }).click();
-        await page.getByLabel('Z max travel ($132)').fill('120');
-        const code = await page.locator('#gcode').innerText();
-        assert.match(code, /%global\.toolchange\.PROBE_DISTANCE=88\.000/);
-        assert.match(code, /%global\.toolchange\.TOOL_OFFSET=posz/);
-        assert.match(code, /%toolchange_complete/);
-        assert.deepEqual(errors, []);
-    } finally {
-        await ctx.close();
-    }
-});
-
-test('embedded with FluidNC 4.x settings, tool length uses $132 and a visible Safe Z kept off the switch', async () => {
-    // as reported by the user's FluidNC 4.1.1
-    const { ctx, w, errors } = await embedded({ settings: { settings: { $10: '1', $13: '0', $22: '1', $130: '531', $131: '180', $132: '356' } } });
-    try {
-        await w.getByRole('button', { name: 'Tool length', exact: true }).click();
-        await w.getByText('Settings', { exact: true }).click();
-        assert.equal(await w.getByLabel('Z max travel ($132)').count(), 0);
-        const safeZ = w.getByLabel('Safe Z');
-        assert.equal(await safeZ.inputValue(), '-10');
-        await w.getByLabel('Sensor Z').fill('-30');
-        const code = () => w.locator('#gcode').innerText();
-        assert.match(await code(), /%global\.toolchange\.PROBE_DISTANCE=324\.000/);
-        assert.match(await code(), /%global\.toolchange\.Z_SAFE_HEIGHT=-10\n/);
-        const start = w.getByRole('button', { name: 'Start', exact: true });
-        assert.equal(await start.isDisabled(), false);
-        // gSender's inch-mode value, run as mm, would sit inside the homing pull-off
-        await safeZ.fill('-0.5');
-        assert.match(await w.locator('#code-note').innerText(), /pull-off \(1 mm\)/);
-        assert.equal(await start.isDisabled(), true);
-        // at or below the sensor approach height the tool would cross into the sensor
-        await safeZ.fill('-29');
-        assert.match(await w.locator('#code-note').innerText(), /2 mm above the sensor Z \(-30\)/);
-        assert.equal(await start.isDisabled(), true);
-        await safeZ.fill('-20');
-        assert.match(await code(), /%global\.toolchange\.Z_SAFE_HEIGHT=-20\n/);
-        assert.equal(await start.isDisabled(), false);
-        // with the switch checks skipped, the warning sits next to the wizard buttons
-        await w.getByLabel('Machine Z range').selectOption('other');
-        assert.match(await w.locator('#tl-note').innerText(), /set to Other: Safe Z is only checked against the sensor/);
-        assert.equal(await start.isDisabled(), false);
+        await page.locator('#gcode').filter({ hasText: 'G38.2' }).waitFor({ state: 'attached' });
+        assert.match(await code(), /%X_THICKNESS=1\.5\n/);
+        assert.equal(await page.getByRole('button', { name: 'Zero', exact: true }).getAttribute('aria-pressed'), 'true');
+        assert.equal(await page.getByRole('button', { name: 'X', exact: true }).getAttribute('aria-pressed'), 'true');
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -303,13 +244,12 @@ test('embedded with FluidNC 4.x settings, tool length uses $132 and a visible Sa
 });
 
 test('embedded in CNCjs, a toolsetter touch passes the connection test and Start sends the preview', async () => {
-    const { ctx, w, fire, emitted, errors } = await embedded();
+    const { ctx, w, fire, emitted, errors } = await embedded({ saved: ZERO });
     try {
         const sent = await emitted();
         const open = sent.find((e) => e[0] === 'open');
         assert.deepEqual(open.slice(1, 3), ['COM7', { controllerType: 'Grbl', baudrate: 115200, rtscts: false }]);
         assert.equal(sent.some((e) => e[0] === 'close'), false);
-        await w.getByLabel('Touch plate').selectOption('Z Probe');
         const probe = w.getByRole('button', { name: 'Probe', exact: true });
         await assert.doesNotReject(probe.click());
         const start = w.getByRole('button', { name: 'Start probe' });
@@ -323,7 +263,7 @@ test('embedded in CNCjs, a toolsetter touch passes the connection test and Start
         await fire('controller:state', 'Grbl', grblState());
         assert.equal(await touch.getAttribute('data-touch'), 'none');
         assert.equal(await start.isDisabled(), false);
-        const preview = (await w.locator('#gcode').innerText()).split('\n');
+        const preview = (await w.locator('#gcode').textContent()).split('\n');
         await start.click();
         const command = (await emitted()).find((e) => e[0] === 'command');
         assert.deepEqual(command.slice(1, 3), ['COM7', 'gcode']);
@@ -336,7 +276,7 @@ test('embedded in CNCjs, a toolsetter touch passes the connection test and Start
 });
 
 test('embedded in CNCjs, the probe input shows as Probe and Run waits for an idle machine', async () => {
-    const { ctx, w, fire, errors } = await embedded();
+    const { ctx, w, fire, errors } = await embedded({ saved: ZERO });
     try {
         await fire('controller:state', 'Grbl', grblState({ pinState: 'P' }));
         assert.equal(await w.getByTestId('touch-status').getAttribute('data-touch'), 'probe');
@@ -361,57 +301,14 @@ test('embedded in CNCjs, the probe input shows as Probe and Run waits for an idl
     }
 });
 
-test('embedded in CNCjs, status reports leave the dropdowns alone', async () => {
-    const { ctx, w, fire, errors } = await embedded();
-    try {
-        await w.getByRole('button', { name: 'XYZ', exact: true }).click();
-        const marked = () => w.locator('#diameter option, #plate option').evaluateAll((els) => els.map((el) => el.dataset.mark));
-        await w.locator('#diameter option, #plate option').evaluateAll((els) => els.forEach((el, i) => { el.dataset.mark = String(i); }));
-        const before = await marked();
-        for (const pinState of ['P', '', 'T']) await fire('controller:state', 'Grbl', grblState({ pinState }));
-        assert.deepEqual(await marked(), before);
-        assert.deepEqual(errors, []);
-    } finally {
-        await ctx.close();
-    }
-});
-
 test('embedded in CNCjs, routines follow the machine\'s G20', async () => {
-    const { ctx, w, fire, errors } = await embedded();
+    const { ctx, w, fire, errors } = await embedded({ saved: ZERO });
     try {
         await fire('controller:state', 'Grbl', grblState({ units: 'G20' }));
-        const code = await w.locator('#gcode').innerText();
+        const code = await w.locator('#gcode').textContent();
         assert.match(code, /^G21\n/);
         assert.match(code, /G91 G20/);
         assert.match(code, /\nG90\nG20$/);
-        assert.equal(await w.locator('#units-row').isHidden(), true);
-        assert.deepEqual(errors, []);
-    } finally {
-        await ctx.close();
-    }
-});
-
-test('embedded in CNCjs, the tool length steps send gSender\'s wizard with its context', async () => {
-    const { ctx, w, fire, emitted, errors } = await embedded({ settings: { settings: { $132: '120' } } });
-    try {
-        await w.getByRole('button', { name: 'Tool length', exact: true }).click();
-        await w.getByLabel('Sensor X').fill('-12.5');
-        await w.getByLabel('Sensor Y').fill('-400');
-        await w.getByLabel('Sensor Z').fill('-30');
-        assert.equal(await w.getByRole('button', { name: 'Probe tool length' }).isDisabled(), true);
-        await w.getByRole('button', { name: 'Start', exact: true }).click();
-        // the connection test waits for the toolsetter
-        assert.equal(await w.getByRole('button', { name: 'Probe tool length' }).isDisabled(), true);
-        await fire('controller:state', 'Grbl', grblState({ pinState: 'T' }));
-        await w.getByRole('button', { name: 'Probe tool length' }).click();
-        await w.getByRole('button', { name: 'Resume' }).click();
-        const commands = (await emitted()).filter((e) => e[0] === 'command');
-        assert.equal(commands.length, 3);
-        assert.ok(commands[0][3].includes('%global.toolchange.PROBE_DISTANCE=88.000'));
-        assert.ok(commands[0][3].includes('%global.toolchange.PROBE_POS_X=-12.5'));
-        assert.ok(commands[1][3].includes('%global.toolchange.TOOL_OFFSET=posz'));
-        assert.ok(commands[2][3].includes('%toolchange_complete'));
-        for (const c of commands) assert.deepEqual(c[4], { programFeedrate: 'F1000', spindleRate: '0' });
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -419,7 +316,7 @@ test('embedded in CNCjs, the tool length steps send gSender\'s wizard with its c
 });
 
 test('embedded in CNCjs, nothing can start while CNCjs is still feeding a routine', async () => {
-    const { ctx, w, fire, errors } = await embedded({ settings: { settings: { $132: '120' } } });
+    const { ctx, w, fire, errors } = await embedded({ saved: ZERO, settings: { settings: { $132: '120' } } });
     try {
         const probe = w.getByRole('button', { name: 'Probe', exact: true });
         assert.equal(await probe.isDisabled(), false);
@@ -435,49 +332,14 @@ test('embedded in CNCjs, nothing can start while CNCjs is still feeding a routin
     }
 });
 
-test('embedded in CNCjs, tool length Start runs once per wizard and Cancel starts over', async () => {
-    const { ctx, w, emitted, errors } = await embedded({ settings: { settings: { $132: '120' } } });
-    try {
-        await w.getByRole('button', { name: 'Tool length', exact: true }).click();
-        await w.getByLabel('Sensor Z').fill('-30');
-        const start = w.getByRole('button', { name: 'Start', exact: true });
-        const cancel = w.locator('#tl-cancel');
-        assert.equal(await cancel.isDisabled(), true);
-        await start.click();
-        assert.equal(await start.isDisabled(), true);
-        await cancel.click();
-        assert.equal(await start.isDisabled(), false);
-        assert.equal((await emitted()).filter((e) => e[0] === 'command').length, 1);
-        assert.deepEqual(errors, []);
-    } finally {
-        await ctx.close();
-    }
-});
-
 test('embedded in CNCjs, status reports keep a selection in the G-code preview', async () => {
-    const { ctx, w, fire, errors } = await embedded();
+    const { ctx, w, fire, errors } = await embedded({ saved: ZERO });
     try {
+        await w.getByText('Show G-code', { exact: true }).click();
         const pre = w.locator('#gcode');
         await pre.evaluate((el) => window.getSelection().selectAllChildren(el));
         await fire('controller:state', 'Grbl', grblState({ pinState: 'P' }));
         assert.ok((await pre.evaluate(() => window.getSelection().toString())).includes('G38.2'));
-        assert.deepEqual(errors, []);
-    } finally {
-        await ctx.close();
-    }
-});
-
-test('removing the last tool on AutoZero falls back to Auto', async () => {
-    const { ctx, page, errors } = await standalone();
-    try {
-        await page.getByLabel('Touch plate').selectOption('AutoZero');
-        await page.getByRole('button', { name: 'XYZ', exact: true }).click();
-        const diameter = page.getByLabel('Tool diameter', { exact: true });
-        await diameter.selectOption('6.35');
-        for (let i = 0; i < 5; i++) await page.getByRole('button', { name: 'Remove' }).click();
-        assert.deepEqual(await diameter.locator('option').allInnerTexts(), ['Auto', 'Tip']);
-        assert.equal(await diameter.inputValue(), 'Auto');
-        assert.match(await page.locator('#gcode').innerText(), /AZ Probe XYZ Auto/);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -493,9 +355,9 @@ test('with site storage blocked the widget still works for the page', async () =
         const errors = [];
         page.on('pageerror', (e) => errors.push(e.message));
         await page.goto('http://widget.test/probe/');
-        await page.locator('#gcode').filter({ hasText: 'G38.2' }).waitFor();
-        await page.getByRole('button', { name: 'XYZ', exact: true }).click();
-        assert.match(await page.locator('#gcode').innerText(), /G10 L20 P0 X0Y0Z0/);
+        await page.locator('#gcode').filter({ hasText: 'G38.2' }).waitFor({ state: 'attached' });
+        await page.getByRole('button', { name: 'Zero', exact: true }).click();
+        assert.match(await page.locator('#gcode').textContent(), /G10 L20 P0 X0Y0/);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -505,13 +367,14 @@ test('with site storage blocked the widget still works for the page', async () =
 test('an invalid entry\'s tooltip goes once the field shows a valid value again', async () => {
     const { ctx, page, errors } = await standalone();
     try {
+        await page.getByRole('button', { name: 'Zero', exact: true }).click();
         await page.getByText('Settings', { exact: true }).click();
-        const field = page.getByLabel('Block thickness');
+        const field = page.getByLabel('Tip diameter');
         const help = await field.getAttribute('title');
         await field.fill('-3');
         assert.equal(await field.getAttribute('aria-invalid'), 'true');
         await field.blur();
-        assert.equal(await field.inputValue(), '15');
+        assert.equal(await field.inputValue(), '2');
         assert.equal(await field.getAttribute('title'), help);
         assert.deepEqual(errors, []);
     } finally {
@@ -523,144 +386,10 @@ test('framed by CNCjs from another origin, the widget explains it cannot probe',
     const { ctx, w, errors } = await embedded({ widget: 'http://widget.test' });
     try {
         await w.locator('#status').filter({ hasText: 'served by CNCjs itself' }).waitFor();
-        assert.equal(await w.getByRole('button', { name: 'Probe', exact: true }).isDisabled(), true);
+        assert.equal(await w.getByRole('button', { name: 'Status', exact: true }).isDisabled(), true);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
-    }
-});
-
-test('tool length mode hides the touch plate and Zero-only controls, and Zero brings them back', async () => {
-    const { ctx, page, errors } = await standalone();
-    try {
-        await page.getByText('Settings', { exact: true }).click();
-        const fields = () => page.locator('#fields label').allInnerTexts();
-        const zeroOnly = () => Promise.all([
-            page.getByLabel('Touch plate'),
-            page.getByRole('group', { name: 'Probing routine' }),
-            page.getByRole('group', { name: 'Corner' }),
-            page.locator('#probe-image'),
-            page.getByRole('button', { name: 'Probe', exact: true }),
-        ].map((el) => el.isVisible()));
-        const zeroFields = await fields();
-        assert.deepEqual(await zeroOnly(), [true, true, true, true, true]);
-        assert.ok(zeroFields.includes('Block thickness (mm)'), zeroFields.join());
-
-        for (const plate of ['Standard Block', 'Z Probe', '3D Probe', 'AutoZero', 'BitZero']) {
-            await page.getByLabel('Touch plate').selectOption(plate);
-            await page.getByRole('button', { name: 'Tool length', exact: true }).click();
-            assert.deepEqual(await zeroOnly(), [false, false, false, false, false], plate);
-            // only the settings the wizard reads: its feeds, retraction and the $132 stand-in
-            assert.deepEqual(await fields(), ['Fast find (mm/min)', 'Slow find (mm/min)', 'Retraction (mm)', 'Z max travel ($132) (mm)'], plate);
-            assert.equal(await page.getByRole('button', { name: 'Tool length', exact: true }).getAttribute('aria-pressed'), 'true');
-            assert.match(await page.locator('#tl-help').innerText(), /fixed toolsetter at the Sensor position.*use Zero and the Z routine with your touch plate selected/s);
-            // the connection test still gates the wizard's probe step
-            assert.equal(await page.getByLabel('Connection test').isVisible(), true);
-            await page.getByRole('button', { name: 'Zero', exact: true }).click();
-            assert.equal(await page.getByLabel('Touch plate').inputValue(), plate);
-        }
-        await page.getByLabel('Touch plate').selectOption('Standard Block');
-        assert.deepEqual(await zeroOnly(), [true, true, true, true, true]);
-        assert.deepEqual(await fields(), zeroFields);
-        assert.equal(await page.locator('#tl-help').isVisible(), false);
-        assert.deepEqual(errors, []);
-    } finally {
-        await ctx.close();
-    }
-});
-
-const wizardSetup = async () => {
-    const page = await embedded({ settings: { settings: { $132: '120' } } });
-    const { w, fire } = page;
-    await w.getByRole('button', { name: 'Tool length', exact: true }).click();
-    await w.getByLabel('Sensor Z').fill('-30');
-    await w.getByLabel('Connection test').uncheck();
-    const busy = () => fire('feeder:status', { hold: false, queue: 12, pending: true });
-    const idle = () => fire('feeder:status', { hold: false, queue: 0, pending: false });
-    const buttons = {
-        stop: w.getByRole('button', { name: 'Stop', exact: true }),
-        start: w.getByRole('button', { name: 'Start', exact: true }),
-        probe: w.getByRole('button', { name: 'Probe tool length' }),
-        resume: w.getByRole('button', { name: 'Resume' }),
-    };
-    // which wizard buttons are enabled
-    const enabled = async () => Object.fromEntries(await Promise.all(['start', 'probe', 'resume'].map(async (k) => [k, !(await buttons[k].isDisabled())])));
-    return { ...page, busy, idle, ...buttons, enabled };
-};
-
-test('embedded in CNCjs, Stop during Start sends the wizard back to Start', async () => {
-    const { ctx, w, emitted, errors, busy, idle, stop, start, enabled } = await wizardSetup();
-    try {
-        assert.equal(await stop.isVisible(), false);
-        await start.click();
-        await busy();
-        assert.equal(await stop.isVisible(), true);
-        await stop.click();
-        assert.ok((await emitted()).some((e) => e[0] === 'command' && e[2] === 'feeder:stop'));
-        await idle();
-        assert.equal(await stop.isVisible(), false);
-        assert.deepEqual(await enabled(), { start: true, probe: false, resume: false });
-        assert.match(await w.locator('#message').innerText(), /run the tool length wizard again from Start/);
-        assert.deepEqual(errors, []);
-    } finally {
-        await ctx.close();
-    }
-});
-
-test('embedded in CNCjs, a Probe step cut short by Stop, alarm, reset or a failed line keeps Start and asks to probe again', async () => {
-    const interruptions = {
-        stop: async (page) => page.stop.click(),
-        alarm: async (page) => page.fire('controller:state', 'Grbl', grblState({ activeState: 'Alarm' })),
-        reset: async (page) => page.fire('serialport:read', 'Grbl 4.1 [FluidNC v4.1.1 (wifi) \'$\' for help]'),
-        // the last line fails: its error ack also drains CNCjs's feeder
-        error: async (page) => page.fire('serialport:read', 'error:20'),
-    };
-    for (const [how, interrupt] of Object.entries(interruptions)) {
-        const page = await wizardSetup();
-        try {
-            await page.start.click();
-            await page.busy();
-            await page.idle();
-            await page.probe.click();
-            await page.busy();
-            await interrupt(page);
-            await page.idle();
-            await page.fire('controller:state', 'Grbl', grblState());
-            // Start's saved position, spindle and modes stand; no length was stored
-            assert.deepEqual(await page.enabled(), { start: false, probe: true, resume: false }, how);
-            assert.match(await page.w.locator('#message').innerText(), /probe the tool again; Start's saved position is kept/, how);
-            assert.doesNotMatch(await page.w.locator('#tl-note').innerText(), /Tool length stored/, how);
-            assert.deepEqual(page.errors, [], how);
-        } finally {
-            await page.ctx.close();
-        }
-    }
-});
-
-test('embedded in CNCjs, a finished wizard survives Stop, alarms and status lines from other routines', async () => {
-    const page = await wizardSetup();
-    try {
-        await page.start.click();
-        await page.busy();
-        await page.idle();
-        await page.probe.click();
-        await page.busy();
-        await page.idle();
-        // finished: Resume, or probe again
-        assert.deepEqual(await page.enabled(), { start: false, probe: true, resume: true });
-        // a Zero routine, stopped, then an alarm and ordinary controller lines
-        await page.busy();
-        await page.stop.click();
-        await page.idle();
-        await page.fire('controller:state', 'Grbl', grblState({ activeState: 'Alarm' }));
-        await page.fire('serialport:read', 'ok');
-        await page.fire('controller:state', 'Grbl', grblState());
-        assert.deepEqual(await page.enabled(), { start: false, probe: true, resume: true });
-        assert.match(await page.w.locator('#tl-note').innerText(), /Tool length stored/);
-        assert.match(await page.w.locator('#message').innerText(), /^Probing stopped/);
-        assert.deepEqual(page.errors, []);
-    } finally {
-        await page.ctx.close();
     }
 });
 
@@ -668,11 +397,10 @@ test('tool change mode previews the setter blocks and checks its settings togeth
     const { ctx, page, errors } = await standalone();
     try {
         await page.getByRole('button', { name: 'Tool change', exact: true }).click();
-        // its tap gates replace the connection test; no touch plate
+        // its tap gates replace the connection test
         assert.equal(await page.getByLabel('Connection test').isVisible(), false);
-        assert.equal(await page.getByLabel('Touch plate').isVisible(), false);
         assert.equal(await page.getByTestId('touch-status').isVisible(), true);
-        const code = () => page.locator('#gcode').innerText();
+        const code = () => page.locator('#gcode').textContent();
         assert.match(await code(), /; Measure tool\nM5\nG21 G94 G90 G49 G54\nG53 G0 Z-5\no100 if \[\[#5381 NE #5223\] OR \[#5382 NE 1\]\]\n/);
         await page.getByText('Settings', { exact: true }).click();
         assert.deepEqual(await page.locator('#fields label').allInnerTexts(), [
@@ -691,7 +419,7 @@ test('tool change mode previews the setter blocks and checks its settings togeth
         assert.equal(await swapZ.getAttribute('aria-invalid'), null);
         assert.match(await code(), /\nG53 G0 Z-2\nG53 G0 X-531\.006 Y-150\.781\nG53 G0 Z-3\n/);
         await page.reload();
-        await page.locator('#gcode').filter({ hasText: 'G53 G0 Z-3' }).waitFor();
+        await page.locator('#gcode').filter({ hasText: 'G53 G0 Z-3' }).waitFor({ state: 'attached' });
         assert.equal(await page.getByRole('button', { name: 'Tool change', exact: true }).getAttribute('aria-pressed'), 'true');
         assert.deepEqual(errors, []);
     } finally {
@@ -742,20 +470,36 @@ const toolChangeSetup = async ({ offsets = [] } = {}) => {
     assert.deepEqual(feeder.lines(), ['$#']);
     await feeder.step({ replies: offsets });
     await page.fire('serialport:read', IDLE_REPORT);
+    const button = (name) => page.w.getByRole('button', { name, exact: true });
+    const reply = async (...lines) => {
+        for (const line of lines) await page.fire('serialport:read', line);
+    };
+    // clicks a button and takes the block it sent
+    const start = async (name) => {
+        await button(name).click();
+        await feeder.take();
+    };
     return {
         ...page,
         feeder,
-        button: (name) => page.w.getByRole('button', { name, exact: true }),
-        reply: async (...lines) => {
-            for (const line of lines) await page.fire('serialport:read', line);
-        },
-        // clicks a button and takes the block it sent
-        start: async (name) => {
-            await page.w.getByRole('button', { name, exact: true }).click();
-            await feeder.take();
-        },
+        button,
+        reply,
+        start,
         prompt: () => page.w.locator('#tc-prompt-text').innerText(),
         message: () => page.w.locator('#message').innerText(),
+        setterState: () => page.w.locator('#tc-setter-check').innerText(),
+        // a Setter press test the toolsetter passes, which lifts the setter lock
+        passSetter: async () => {
+            await start('Setter press test');
+            await feeder.through(3);
+            await feeder.step({ ack: false });
+            await page.fire('controller:state', 'Grbl', grblState({ pinState: 'T', activeState: 'Run' }));
+            await page.fire('controller:state', 'Grbl', grblState());
+            await reply('ok');
+            await feeder.step();
+            await reply(IDLE_REPORT);
+            assert.equal(await page.w.locator('#tc-setter-check').innerText(), 'Setter: passed');
+        },
     };
 };
 
@@ -800,6 +544,7 @@ test('embedded in CNCjs, a program paused at M6 resumes only after a measurement
     const page = await toolChangeSetup();
     const { ctx, w, fire, emitted, errors, button, feeder, start, reply, prompt, message } = page;
     try {
+        await page.passSetter();
         await fire('workflow:state', 'paused');
         await fire('sender:status', { hold: true, holdReason: { data: 'M6', msg: 'M6 T2' }, sent: 120, total: 900, received: 120 });
         await w.getByRole('heading', { name: 'Program paused at M6 (M6 T2)' }).waitFor();
@@ -872,7 +617,7 @@ test('embedded in CNCjs, a program paused at M6 resumes only after a measurement
 });
 
 test('embedded in CNCjs, a routine whose last feeder:status says pending lets the next one start once acked', async () => {
-    const { ctx, w, fire, errors } = await embedded();
+    const { ctx, w, fire, errors } = await embedded({ saved: ZERO });
     try {
         const probe = w.getByRole('button', { name: 'Probe', exact: true });
         // a tick caught the last line in flight; its ack drains the feeder silently
@@ -951,6 +696,7 @@ const measuredAtM6 = async (page) => {
     const { fire, feeder, start, reply, button } = page;
     await fire('workflow:state', 'paused');
     await fire('sender:status', { hold: true, holdReason: { data: 'M6', msg: 'M6 T2' }, sent: 120, total: 900, received: 120 });
+    if (await page.setterState() !== 'Setter: passed') await page.passSetter();
     await start('Measure tool');
     await feeder.through(feeder.total() - 1);
     await feeder.step({ replies: ['[G54:0.000,0.000,-165.500]', '[G59.3:-165.500,1.000,-30.644]'] });
@@ -1037,6 +783,7 @@ test('embedded in CNCjs, Z zero stops if the toolsetter fires in its tap gate, a
     const page = await toolChangeSetup({ offsets: OFFSETS });
     const { ctx, w, fire, errors, feeder, start, prompt, message } = page;
     try {
+        await page.passSetter();
         await w.getByText('Settings', { exact: true }).click();
         await w.getByLabel('Tap gate feed').fill('12');
         // an input already touched when it is sent does not count as the tap
@@ -1066,6 +813,7 @@ test('embedded in CNCjs, Z zero ignores its own setter touch after a tap gate wh
     const page = await toolChangeSetup({ offsets: OFFSETS });
     const { ctx, fire, errors, feeder, start, reply, prompt, message } = page;
     try {
+        await page.passSetter();
         await start('Z zero + setter reference (3D probe only)');
         // the tap came and went between status reports: the gate line is acked unseen
         await feeder.through(3);
@@ -1141,6 +889,117 @@ test('embedded in CNCjs, the automatic $# waits for the controller settings and 
         assert.equal((await sentBlocks(page)).length, 1);
         await fire('controller:state', 'Grbl', grblState());
         assert.equal((await sentBlocks(page)).length, 2);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+const SETTER_BUTTONS = ['Z zero + setter reference (3D probe only)', 'Setter reference with current tool', 'Measure tool', 'Setter check'];
+
+test('embedded in CNCjs, the setter lock keeps the setter searches off until a press test passes', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, w, errors, button, setterState, passSetter } = page;
+    try {
+        assert.equal(await setterState(), 'Setter: not verified');
+        assert.equal(await w.locator('#tc-lock').isVisible(), true);
+        for (const name of SETTER_BUTTONS) {
+            assert.equal(await button(name).isDisabled(), true, name);
+            assert.equal(await button(name).getAttribute('title'), 'Run the Setter press test first', name);
+        }
+        for (const name of ['Setter press test', 'Go to tool change', 'Status']) assert.equal(await button(name).isDisabled(), false, name);
+        await passSetter();
+        for (const name of SETTER_BUTTONS) assert.equal(await button(name).isDisabled(), false, name);
+        assert.match(await button('Setter check').getAttribute('title'), /^Three slow touches/);
+        assert.equal(await w.locator('#tc-lock').isVisible(), false);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, a press test the 3D probe stops or that ends in an alarm fails the setter', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, fire, errors, button, feeder, start, reply, message, setterState, passSetter } = page;
+    try {
+        await passSetter();
+        // the 3D probe, not the setter, stops the creep
+        await start('Setter press test');
+        await feeder.through(3);
+        await feeder.step({ ack: false });
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'P', activeState: 'Run' }));
+        await fire('controller:state', 'Grbl', grblState());
+        await reply('ok');
+        await feeder.step();
+        await reply(IDLE_REPORT);
+        assert.equal(await setterState(), 'Setter: failed');
+        assert.match(await message(), /^The 3D probe stopped Z, not the setter/);
+        for (const name of SETTER_BUTTONS) assert.equal(await button(name).isDisabled(), true, name);
+
+        // the setter never triggers
+        await passSetter();
+        await start('Setter press test');
+        await feeder.through(3);
+        await feeder.step({ replies: ['ALARM:5 (Probe fail)'], ack: false });
+        await fire('controller:state', 'Grbl', grblState({ activeState: 'Alarm' }));
+        assert.equal(await setterState(), 'Setter: failed');
+        assert.match(await message(), /Setter press test did not finish\. ALARM 5 means the setter did not respond.*Setter: failed\./);
+        await fire('controller:state', 'Grbl', grblState());
+        for (const name of SETTER_BUTTONS) assert.equal(await button(name).isDisabled(), true, name);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, an alarm in a setter search, a reset or a reopened port asks for the press test again', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, fire, errors, feeder, start, reply, message, setterState, passSetter } = page;
+    try {
+        await passSetter();
+        await start('Setter check');
+        await feeder.through(5);
+        assert.equal(await feeder.step({ replies: ['ALARM:5 (Probe fail)'], ack: false }), 'G91 G38.2 Z-265 F800');
+        assert.equal(await setterState(), 'Setter: not verified');
+        assert.match(await message(), /Setter: not verified any more\. Run the Setter press test/);
+        await fire('controller:state', 'Grbl', grblState());
+
+        await passSetter();
+        await reply('Grbl 4.1 [FluidNC v4.1.1 (wifi) \'$\' for help]');
+        assert.equal(await setterState(), 'Setter: not verified');
+
+        await passSetter();
+        await fire('serialport:close', { port: 'COM7' });
+        await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
+        assert.equal(await setterState(), 'Setter: not verified');
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, an input touched at rest for more than one status report gets a hint', async () => {
+    const { ctx, w, fire, errors } = await embedded({ saved: ZERO });
+    try {
+        const hint = w.locator('#rest-hint');
+        // one report is a passing touch
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T' }));
+        assert.equal(await hint.isVisible(), false);
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T' }));
+        assert.equal(await hint.innerText(), 'Toolsetter reads touched at rest: setter unplugged or its wire broken. Every probe move will refuse to start (ALARM 4).');
+        await fire('controller:state', 'Grbl', grblState());
+        assert.equal(await hint.isVisible(), false);
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'P' }));
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'P' }));
+        assert.match(await hint.innerText(), /^3D probe reads touched at rest: stylus deflected or resting on something\./);
+        // pushing the needle for the connection test is on purpose
+        await w.getByRole('button', { name: 'Probe', exact: true }).click();
+        assert.equal(await hint.isVisible(), false);
+        // and nothing is at rest while the machine moves
+        await w.getByRole('button', { name: 'Cancel', exact: true }).click();
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T', activeState: 'Run' }));
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T', activeState: 'Run' }));
+        assert.equal(await hint.isVisible(), false);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();

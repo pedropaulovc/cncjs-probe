@@ -11,9 +11,6 @@ const stubs = fileURLToPath(new URL('../stubs/', import.meta.url));
 
 const STUBS = {
     'app/store/redux': 'redux.js',
-    'app/store': 'store.js',
-    'app/lib/controller': 'controller.js',
-    'app/lib/toolChangeUtils': 'toolChangeUtils.js',
 };
 
 const gsenderAliases = {
@@ -31,7 +28,7 @@ const gsenderAliases = {
 let loaded = null;
 
 export const resetGsender = (state = {}) => {
-    globalThis.__gsender = { redux: {}, store: {}, commands: [], probeSettings: null, ...state };
+    globalThis.__gsender = { redux: {}, ...state };
 };
 
 export function loadUpstream() {
@@ -43,7 +40,6 @@ export function loadUpstream() {
                 "export * as probing from './lib/Probing.ts';",
                 "export * as units from './lib/units.ts';",
                 "export * as softLimits from './lib/SoftLimits.js';",
-                "export { default as createWizard } from './wizards/probeToolLength.tsx';",
             ].join('\n'),
             resolveDir: root,
             loader: 'ts',
