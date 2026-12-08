@@ -55,7 +55,9 @@ const EVENTS = [
     'controller:state',
     'workflow:state',
     'feeder:status',
-    // only the controller's startup banner is used (a reset); see app.js
+    // a program held at an M6 (holdReason); see setter-reference.js
+    'sender:status',
+    // the controller's startup banner (a reset), $# offsets, alarms and errors; see app.js
     'serialport:read',
 ];
 

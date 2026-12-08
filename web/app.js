@@ -31,8 +31,26 @@ import {
     zeroRoutine,
 } from './lib/model.js';
 import { setControllerSettings, setMachinePosition } from './lib/machine-store.js';
-import { TOUCH_LABELS, TOUCH_NONE, connectivityAfter, touchFromPinState } from './lib/touch.js';
+import { TOUCH_BOTH, TOUCH_LABELS, TOUCH_NONE, TOUCH_PROBE, TOUCH_TOOLSETTER, connectivityAfter, touchFromPinState } from './lib/touch.js';
 import { embeddingOf, joinPort } from './lib/cncjs.js';
+import {
+    DEFAULT_Z_TRAVEL,
+    M6_MEASURED,
+    M6_PARKED,
+    M6_PAUSED,
+    REFERENCE_UNKNOWN,
+    TOOL_CHANGE_LABELS,
+    canResume,
+    emptyReference,
+    initialM6,
+    m6Active,
+    m6After,
+    m6PauseOf,
+    referenceAfter,
+    referenceState,
+    toolChangeBlocks,
+    toolChangeProblems,
+} from './lib/setter-reference.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -60,6 +78,7 @@ const NO_MACHINE = {
     activeState: null,
     workflowState: null,
     feeder: 'idle', // 'idle' | 'busy'
+    sender: null, // CNCjs's sender:status: a program's progress and hold reason
     modalUnits: undefined,
     distance: undefined,
     mpos: {},
@@ -73,7 +92,25 @@ let link = null;
 // run: 'closed' | 'open'; connectivity: 'waiting' | 'confirmed'; toolLength: 'ready' | 'started' | 'probed'
 // tlPending follows the last sent tool length step through CNCjs's feeder:
 // 'none' | 'start-sent' | 'start-running' | 'probe-sent' | 'probe-running'.
-const ui = { run: 'closed', connectivity: 'waiting', toolLength: 'ready', tlPending: 'none', message: null };
+// Tool change: tcAction is the block being followed through the feeder ('none' or
+// a TC_ACTIONS id), tcPhase 'none' | 'sent' | 'running' | 'touched' | 'wrong'
+// (a tap gate saw the input it waits for, or the other one), tcDone the last block
+// that finished; tcSent what the reference said when it was sent; tcResult the
+// last measurement; reference the controller's last $#; m6 a program held at M6.
+const ui = {
+    run: 'closed',
+    connectivity: 'waiting',
+    toolLength: 'ready',
+    tlPending: 'none',
+    message: null,
+    tcAction: 'none',
+    tcPhase: 'none',
+    tcDone: 'none',
+    tcSent: { reads: 0, g54z: null },
+    tcResult: null,
+    reference: emptyReference(),
+    m6: initialM6(),
+};
 
 const PLATE_TYPES = [
     TOUCHPLATE_TYPE_STANDARD,
@@ -91,6 +128,14 @@ const routineMachine = () => {
 };
 const units = () => unitsOf(settings, routineMachine());
 const reported = () => machine.settings?.settings ?? {};
+// Machine Z runs from -zTravel (bottom) up to 0, for Tool change's Z checks.
+const zTravel = () => {
+    const travel = Number(reported().$132);
+    if (reported().$132 !== undefined && Number.isFinite(travel) && travel > 0) return travel;
+    return settings.zMaxTravel ?? DEFAULT_Z_TRAVEL;
+};
+// $# offsets are in report units: inches when $13=1
+const mmPerReportUnit = () => (reported().$13 === '1' ? 25.4 : 1);
 const portReady = () => machine.link === 'joined' && machine.portState === 'open';
 const clickable = () => canClick({
     connected: portReady(),
@@ -142,19 +187,52 @@ const FIELDS = [
     { id: 'probeMovementSpeed', label: 'Probe Movement Speed', kind: 'feed', use: 'zero', range: 'nonNegative', ...probeSetting('probeMovementSpeed'), hidden: (p) => p === TOUCHPLATE_TYPE_BITZERO, title: 'Feed rate for retract/reposition moves during probing. If 0, these moves use rapid (G0). If set, they use a controlled feed move (G1) at this speed instead. (Default 0)' },
     { id: 'zRetractNormal', label: 'Final Z retract', kind: 'len', use: 'zero', min: 1, ...probeSetting('zRetractNormal'), hidden: (p) => offersAutoAndTip(p), title: 'How far to move away in the Z-axis at the end of the routine. (Default 2)' },
     { id: 'zRetractAuto', label: 'Final Z retract', kind: 'len', use: 'zero', min: 1, ...probeSetting('zRetractAuto'), hidden: (p) => p !== TOUCHPLATE_TYPE_AUTOZERO, title: 'How far to move away in the Z-axis at the end of the routine. (Default 1)' },
-    { id: 'zMaxTravel', label: 'Z max travel ($132)', kind: 'mm', use: 'both', optional: true, get: (s) => s.zMaxTravel, set: (s, v) => ({ ...s, zMaxTravel: v }), hidden: () => reported().$132 !== undefined, title: 'Your controller does not report $132 (FluidNC 3.x does not). Z travel from home to the bottom, used to limit probe moves like gSender does.' },
+    { id: 'zMaxTravel', label: 'Z max travel ($132)', kind: 'mm', use: 'all', optional: true, get: (s) => s.zMaxTravel, set: (s, v) => ({ ...s, zMaxTravel: v }), hidden: () => reported().$132 !== undefined, title: 'Your controller does not report $132 (FluidNC 3.x does not). Z travel from home to the bottom, used to limit probe moves like gSender does, and Tool change\'s travel and swap Z.' },
+    ...[
+        ['setterX', 'machine', 'Machine X of the setter button. (Default -531.006)'],
+        ['setterY', 'machine', 'Machine Y of the setter button. (Default -150.781)'],
+        ['travelZ', 'machine', 'Machine Z for every XY move, near the top so long tools clear the work. (Default -5)'],
+        ['swapZ', 'machine', 'Machine Z over the setter where you swap tools and the setter search starts. At or below the travel Z; a tool fits if its tip is still above the setter here. (Default -85)'],
+        ['setterSearch', 'mm', 'How far below the swap Z the setter search goes before it stops with ALARM 5. (Default 265)'],
+        ['setterFeed', 'mmFeed', 'Feed of the setter search. (Default 800)'],
+        ['stockSearch', 'mm', 'How far Z zero + setter reference searches down for the stock. (Default 20)'],
+        ['stockFeed', 'mmFeed', 'Feed of the stock search. (Default 150)'],
+        ['slowFeed', 'mmFeed', 'Feed of the slow touch after the back-off, on the stock and on the setter. Its trigger height is the one stored. (Default 30)'],
+        ['backOff', 'mm', 'How far Z backs off before the slow touch, which searches 5 mm. (Default 2)'],
+        ['tapGate', 'mm', 'How far Z creeps up waiting for the stylus tap (Z zero) or the plunger press (press test) before it stops with ALARM 5. (Default 5)'],
+        ['tapGateFeed', 'mmFeed', 'Feed of the tap gate creep: 5 mm at F10 is about 30 s to tap. (Default 10)'],
+    ].map(([key, kind, title]) => ({
+        id: `tc-${key}`,
+        label: TOOL_CHANGE_LABELS[key],
+        kind,
+        use: 'toolChange',
+        range: kind === 'machine' ? 'any' : 'positive',
+        get: (s) => s.toolChange[key],
+        set: (s, v) => ({ ...s, toolChange: { ...s.toolChange, [key]: v } }),
+        // the rules that need more than this field: swap Z below travel Z, Z inside travel
+        problem: (s) => toolChangeProblems(s.toolChange, zTravel())[key],
+        title,
+    })),
 ];
-const fieldShown = (field, plate, mode) => (field.use === 'both' || mode === 'zero') && !field.hidden(plate, mode);
+// use: 'zero' (Zero only) | 'both' (Zero and Tool length) | 'toolChange' | 'all'
+const fieldShown = (field, plate, mode) => {
+    if (field.hidden?.(plate, mode)) return false;
+    if (field.use === 'all') return true;
+    if (mode === 'toolChange') return field.use === 'toolChange';
+    return field.use === 'both' || (field.use === 'zero' && mode === 'zero');
+};
 
+// kinds always in mm whatever the machine's units: 'machine' is a machine coordinate
+const FIXED_UNITS = { mm: 'mm', machine: 'mm, machine', mmFeed: 'mm/min' };
 const unitLabel = (kind) => {
-    if (kind === 'mm') return 'mm';
+    if (FIXED_UNITS[kind]) return FIXED_UNITS[kind];
     if (kind === 'feed') return `${units()}/min`;
     return units();
 };
 const shownValue = (field) => {
     const value = field.get(settings);
     if (value === null || value === undefined) return '';
-    if (field.kind === 'mm') return String(value);
+    if (FIXED_UNITS[field.kind]) return String(value);
     return String(toDisplay(value, units()));
 };
 const parsedValue = (field, text) => {
@@ -166,7 +244,7 @@ const parsedValue = (field, text) => {
     const range = field.range ?? 'positive';
     if (n < 0 && range !== 'any') return { error: 'Must not be negative.' };
     if (n === 0 && range === 'positive') return { error: 'Must be more than 0.' };
-    const mm = field.kind === 'mm' ? n : fromDisplay(n, units());
+    const mm = FIXED_UNITS[field.kind] ? n : fromDisplay(n, units());
     if (field.min !== undefined && mm < field.min) return { error: `At least ${toDisplay(field.min, units())} ${unitLabel(field.kind)}.` };
     return { value: mm };
 };
@@ -202,10 +280,16 @@ function renderFields() {
         const input = $(`f-${field.id}`);
         if (document.activeElement === input) continue;
         input.value = shownValue(field);
-        input.removeAttribute('aria-invalid');
-        input.title = field.title;
+        markField(input, field, field.problem?.(settings));
     }
 }
+
+// A stored value can still be wrong next to another one (Swap Z above Travel Z).
+const markField = (input, field, problem) => {
+    if (problem) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+    input.title = problem ?? field.title;
+};
 
 $('fields').addEventListener('input', (e) => {
     const field = FIELDS.find((f) => f.id === e.target.dataset.field);
@@ -216,9 +300,8 @@ $('fields').addEventListener('input', (e) => {
         e.target.title = parsed.error;
         return;
     }
-    e.target.removeAttribute('aria-invalid');
-    e.target.title = field.title;
     update(field.set(settings, parsed.value));
+    markField(e.target, field, field.problem?.(settings));
 });
 $('fields').addEventListener('focusout', () => render());
 
@@ -354,12 +437,133 @@ function renderToolLength(routine) {
     $('tl-note').textContent = routine.reason ?? [routine.note, step].filter(Boolean).join(' ');
 }
 
+// ---------- Tool change mode (setter reference) ----------
+// gate: the input a tap gate waits for. duringM6: offered while a program is held
+// at an M6; setting Z0 or a new reference mid-program is not.
+const TC_ACTIONS = {
+    pressTest: { label: 'Setter press test', gate: TOUCH_TOOLSETTER, duringM6: true },
+    zeroReference: { label: 'Z zero + setter reference', gate: TOUCH_PROBE, duringM6: false },
+    reference: { label: 'Setter reference', duringM6: false },
+    go: { label: 'Go to tool change', duringM6: true },
+    measure: { label: 'Measure tool', duringM6: true },
+    check: { label: 'Setter check', duringM6: true },
+    status: { label: 'Status', duringM6: true },
+};
+
+const SWAP_PROMPT = 'Swap the tool, then Measure.';
+// What the operator does while a block runs, by action and tcPhase.
+const TC_PROMPTS = {
+    pressTest: {
+        sent: 'Press the setter plunger now. Z creeps up for about 30 s; no press = ALARM 5.',
+        touched: 'Setter triggered.',
+        wrong: 'That was the 3D probe, not the setter.',
+    },
+    zeroReference: {
+        sent: 'Tap the stylus now. Z creeps up for about 30 s; no tap = ALARM 5.',
+        touched: 'Tap seen: probing the stock, then the setter.',
+    },
+    reference: { sent: 'Measuring the setter reference.' },
+    go: { sent: 'Moving to the tool change position.' },
+    measure: { sent: 'Measuring the tool on the setter.' },
+    check: { sent: 'Touching the setter three times.' },
+};
+
+const tcPrompt = () => {
+    if (ui.tcAction !== 'none') {
+        const prompts = TC_PROMPTS[ui.tcAction] ?? {};
+        if (ui.tcPhase === 'wrong') return prompts.wrong ?? prompts.touched ?? prompts.sent ?? null;
+        if (ui.tcPhase === 'touched') return prompts.touched ?? prompts.sent ?? null;
+        return prompts.sent ?? null;
+    }
+    if (ui.tcDone === 'go' || ui.m6.state === M6_PARKED) return SWAP_PROMPT;
+    return null;
+};
+
+const toolChangeRoutine = () => toolChangeBlocks(settings.toolChange, zTravel());
+
+const tcEnabled = (id, routine) => {
+    if (routine.reason || !clickable()) return false;
+    if (machine.workflowState !== 'paused') return true;
+    return m6Active(ui.m6) && TC_ACTIONS[id].duringM6;
+};
+
+const REFERENCE_TEXT = {
+    ok: ['OK', 'G59.3 X matches G54 Z: Measure tool can carry work Z0 over to the next tool.'],
+    stale: ['Stale', 'Work Z0 changed after the reference (G59.3 X is not G54 Z), so Measure tool would stop with ALARM 5. Run Setter reference with the tool that set Z0, or Z zero + setter reference.'],
+    missing: ['Missing', 'No reference is stored (G59.3 Y is not 1). Run Z zero + setter reference, or set work Z0 and run Setter reference with that tool.'],
+    unknown: ['Unknown', 'Not read yet: run Status.'],
+};
+const mmText = (value) => (Number.isFinite(value) ? value.toFixed(3) : '—');
+
+function renderReference() {
+    const { g54, g593, tlo } = ui.reference;
+    const state = referenceState(ui.reference);
+    $('tc-reference').dataset.state = state;
+    setText($('tc-g54z'), mmText(g54?.[2]));
+    setText($('tc-r'), mmText(g593?.[2]));
+    setText($('tc-tlo'), mmText(tlo?.at(-1)));
+    setText($('tc-state'), REFERENCE_TEXT[state][0]);
+    setText($('tc-state-note'), REFERENCE_TEXT[state][1]);
+    const result = ui.tcResult;
+    $('tc-result').hidden = !result;
+    if (!result) return;
+    setText($('tc-before'), mmText(result.before));
+    setText($('tc-after'), mmText(result.after));
+    setText($('tc-diff'), lengthChange(result.before, result.after));
+}
+
+// A longer tool touches the setter higher, so G54 Z rises by the difference.
+const lengthChange = (before, after) => {
+    if (!Number.isFinite(before)) return 'No G54 Z was read before Measure, so there is nothing to compare: run Status first next time.';
+    if (!Number.isFinite(after)) return '';
+    const delta = Number((after - before).toFixed(3));
+    if (delta === 0) return 'The new tool is the same length as the previous one.';
+    return `The new tool is ${Math.abs(delta).toFixed(3)} mm ${delta > 0 ? 'longer' : 'shorter'} than the previous one.`;
+};
+
+const M6_NOTES = {
+    [M6_PAUSED]: 'Go to tool change, swap the tool, then Measure tool. Resume program unlocks once the new tool is measured with the reference OK.',
+    [M6_PARKED]: 'Swap the tool, then Measure tool.',
+    [M6_MEASURED]: 'Tool measured. Check the new work Z0, then Resume program.',
+};
+
+function renderToolChange(routine) {
+    for (const b of document.querySelectorAll('[data-tc]')) b.disabled = !tcEnabled(b.dataset.tc, routine);
+    const active = m6Active(ui.m6);
+    const reference = referenceState(ui.reference);
+    $('tc-m6').hidden = !active;
+    // the M6 panel carries its own Go and Measure
+    $('tc-change').hidden = active;
+    if (active) {
+        const msg = ui.m6.pause?.msg;
+        setText($('tc-m6-title'), msg ? `Program paused at M6 (${msg})` : 'Program paused at M6');
+        const locked = ui.m6.state === M6_MEASURED && !canResume(ui.m6, reference) ? ` The reference reads ${reference}: Resume program stays locked.` : '';
+        setText($('tc-m6-note'), `${M6_NOTES[ui.m6.state]}${locked}`);
+    }
+    $('tc-resume').disabled = !canResume(ui.m6, reference) || !clickable();
+
+    const prompt = tcPrompt();
+    $('tc-prompt').hidden = !prompt;
+    setText($('tc-prompt-text'), prompt ?? '');
+    const touch = $('tc-touch');
+    touch.dataset.touch = machine.touch;
+    touch.dataset.link = portReady() ? 'on' : 'off';
+    setText($('tc-touch-text'), portReady() ? TOUCH_LABELS[machine.touch] : 'No device connected');
+
+    renderReference();
+    let note = routine.reason ?? '';
+    if (!note && machine.workflowState === 'paused' && !active) note = 'The program is paused, but not at an M6: resume or stop it in CNCjs first.';
+    if (!note && active) note = 'Z zero and Setter reference are off while a program is paused.';
+    setText($('tc-note'), note);
+}
+
 function render() {
     const plate = settings.probeProfile.touchplateType;
     const command = selectedCommand(settings);
     $('status').textContent = statusText();
     for (const b of document.querySelectorAll('[data-mode]')) setPressed(b, b.dataset.mode === settings.mode);
-    $('units-row').hidden = machine.link === 'joined';
+    // Tool change works in machine mm whatever the units
+    $('units-row').hidden = machine.link === 'joined' || settings.mode === 'toolChange';
     for (const b of document.querySelectorAll('[data-units]')) setPressed(b, b.dataset.units === settings.previewUnits);
 
     const select = $('plate');
@@ -378,6 +582,9 @@ function render() {
     $('plate-row').hidden = settings.mode !== 'zero';
     $('zero').hidden = settings.mode !== 'zero';
     $('tool-length').hidden = settings.mode !== 'toolLength';
+    // Tool change's tap gates are the connection test, done by the controller
+    $('tool-change').hidden = settings.mode !== 'toolChange';
+    $('connectivity-row').hidden = settings.mode === 'toolChange';
 
     renderCommands();
     $('corner-row').hidden = plate === TOUCHPLATE_TYPE_ZERO;
@@ -394,6 +601,8 @@ function render() {
 
     const toolLength = toolLengthRoutine(settings);
     renderToolLength(toolLength);
+    const toolChange = toolChangeRoutine();
+    renderToolChange(toolChange);
 
     renderFields();
 
@@ -402,7 +611,7 @@ function render() {
     message.className = `message alert alert-${ui.message?.kind ?? 'info'}`;
     message.textContent = ui.message?.text ?? '';
 
-    renderCode(zero, toolLength);
+    renderCode(zero, toolLength, toolChange);
 }
 
 // Assigned only on change: CNCjs status reports re-render several times a second,
@@ -410,11 +619,18 @@ function render() {
 const setText = (el, text) => {
     if (el.textContent !== text) el.textContent = text;
 };
-function renderCode(zero, toolLength) {
+function renderCode(zero, toolLength, toolChange) {
     const assumed = machine.link === 'joined' ? '' : ` Without a machine this assumes Grbl in ${settings.previewUnits === METRIC_UNITS ? 'G21' : 'G20'}, G90.`;
     if (settings.mode === 'zero') {
         setText($('code-note'), zero.reason ?? `Sent to CNCjs when you start the probe.${assumed}`);
         setText($('gcode'), zero.lines ? zero.lines.join('\n') : '');
+        return;
+    }
+    if (settings.mode === 'toolChange') {
+        setText($('code-note'), toolChange.reason ?? 'Each button sends its block as shown, in machine mm. The controller evaluates the [#…] parameters and the o100 interlock; CNCjs passes them through.');
+        setText($('gcode'), toolChange.reason ? '' : Object.entries(TC_ACTIONS)
+            .flatMap(([id, action], i) => [...(i ? [''] : []), `; ${action.label}`, ...toolChange.blocks[id]])
+            .join('\n'));
         return;
     }
     setText($('code-note'), toolLength.reason ?? ['Each step sends its block. G-code expressions are evaluated by CNCjs.', toolLength.note].filter(Boolean).join(' '));
@@ -512,11 +728,11 @@ $('stop').addEventListener('click', () => {
     if (!link) return;
     link.command('feeder:stop');
     link.command('feedhold');
-    if (abortToolLengthStep('Stopped: the machine is in feed hold; reset or resume it from CNCjs.')) {
-        render();
-        return;
-    }
-    say('Probing stopped: the machine is in feed hold. Reset or resume it from CNCjs.', 'warning');
+    ui.m6 = m6After(ui.m6, { type: 'interrupted' });
+    const why = 'Stopped: the machine is in feed hold; reset or resume it from CNCjs.';
+    const toolLength = abortToolLengthStep(why);
+    const toolChange = abortToolChangeStep(why, 'stop');
+    if (!toolLength && !toolChange) say('Probing stopped: the machine is in feed hold. Reset or resume it from CNCjs.', 'warning');
     render();
 });
 
@@ -538,6 +754,98 @@ function followToolLengthFeed(feeder) {
     if (feeder === 'busy' && ui.tlPending.endsWith('-sent')) ui.tlPending = ui.tlPending.replace('-sent', '-running');
     if (feeder === 'idle' && ui.tlPending.endsWith('-running')) ui.tlPending = 'none';
 }
+
+// What a tool change alarm most likely means, by the block that raised it.
+const TC_ALARM_HINTS = {
+    pressTest: 'ALARM 5 means the setter did not respond: do not measure tools until it is fixed.',
+    zeroReference: 'ALARM 5 before the stock was touched means no tap within the gate, or the probe is unplugged or its battery is flat.',
+    measure: 'ALARM 5 right after the interlock (head at machine Z -4.9) means work Z0 changed after the reference, or none is stored: run Z zero + setter reference again, or put back the tool that set Z0 and run Setter reference.',
+    reference: 'ALARM 5 in a setter search means nothing triggered: check the tool is over the setter, then run the Setter press test.',
+    check: 'ALARM 5 in a setter search means nothing triggered: check the tool is over the setter, then run the Setter press test.',
+};
+
+// A tool change block that does not finish (Stop, alarm, error line, reset, port
+// closed) stored nothing the widget can trust. kind: 'stop' | 'alarm' | 'error' |
+// 'reset' | 'close'. Returns whether a block was interrupted.
+function abortToolChangeStep(why, kind) {
+    if (ui.tcAction === 'none') return false;
+    const action = ui.tcAction;
+    ui.tcAction = 'none';
+    ui.tcPhase = 'none';
+    ui.tcDone = 'none';
+    const hint = kind === 'alarm' ? TC_ALARM_HINTS[action] : null;
+    const after = kind === 'alarm' || kind === 'error' ? 'Unlock if needed, then run Status before any jog, MDI line or other step.' : null;
+    say([why, `${TC_ACTIONS[action].label} did not finish.`, hint, after].filter(Boolean).join(' '), 'warning');
+    return true;
+}
+
+// A sent block is running once the feeder is busy with it and done when it drains.
+function followToolChangeFeed(feeder) {
+    if (ui.tcAction === 'none') return;
+    if (feeder === 'busy' && ui.tcPhase === 'sent') ui.tcPhase = 'running';
+    if (feeder === 'idle' && ui.tcPhase !== 'sent') finishToolChangeStep();
+}
+
+// A tap gate block: the first touch seen says which input fired. CNCjs reports
+// status about every 250 ms, so a quick tap may not be seen at all.
+function followToolChangeTouch(touch) {
+    const gate = TC_ACTIONS[ui.tcAction]?.gate;
+    if (!gate || !['sent', 'running'].includes(ui.tcPhase) || touch === TOUCH_NONE) return;
+    ui.tcPhase = touch === gate || touch === TOUCH_BOTH ? 'touched' : 'wrong';
+}
+
+function finishToolChangeStep() {
+    const action = ui.tcAction;
+    const phase = ui.tcPhase;
+    // a $# reply read after the block was sent
+    const fresh = ui.reference.reads > ui.tcSent.reads;
+    const reference = fresh ? referenceState(ui.reference) : REFERENCE_UNKNOWN;
+    ui.tcAction = 'none';
+    ui.tcPhase = 'none';
+    ui.tcDone = action;
+    ui.m6 = m6After(ui.m6, { type: 'done', action, reference });
+    if (action === 'measure' && fresh) ui.tcResult = { before: ui.tcSent.g54z, after: ui.reference.g54?.[2] ?? null };
+    const unread = fresh ? '' : ' No $# reply was seen;';
+    const notOk = `${unread} the reference reads ${reference}: check the $# lines in the console.`;
+    if (action === 'pressTest' && phase === 'touched') say('Setter press test passed: the toolsetter stopped Z.', 'success');
+    if (action === 'pressTest' && phase === 'wrong') say('The 3D probe stopped Z, not the setter, so the setter is not proven. Run the press test again pressing only the setter plunger.', 'warning');
+    if (action === 'pressTest' && !['touched', 'wrong'].includes(phase)) {
+        say('The press test ended without an alarm, but the widget did not see which input fired (it sees status about every 250 ms). Check the console shows [PRB:…:1], and repeat it watching the indicator if unsure.', 'info');
+    }
+    if (action === 'zeroReference') say(reference === 'ok' ? 'Work Z0 and setter reference stored.' : `Z zero + setter reference finished, but${notOk}`, reference === 'ok' ? 'success' : 'warning');
+    if (action === 'reference') say(reference === 'ok' ? 'Setter reference stored.' : `Setter reference finished, but${notOk}`, reference === 'ok' ? 'success' : 'warning');
+    if (action === 'measure') say(reference === 'ok' ? 'Tool measured: work Z0 moved with the tool length.' : `Measure tool finished, but${notOk}`, reference === 'ok' ? 'success' : 'warning');
+    if (action === 'check') say('Setter check done: the three slow PRB Z values in the console should agree within 0.01 mm.', 'info');
+    if (action === 'go' || action === 'status') say(null);
+}
+
+const toolChangeStep = (id) => {
+    const routine = toolChangeRoutine();
+    if (!tcEnabled(id, routine) || !send(routine.blocks[id])) return;
+    ui.tcAction = id;
+    ui.tcPhase = 'sent';
+    ui.tcDone = 'none';
+    ui.tcSent = { reads: ui.reference.reads, g54z: ui.reference.g54?.[2] ?? null };
+    if (id === 'measure') ui.tcResult = null;
+    ui.m6 = m6After(ui.m6, { type: 'sent', action: id });
+    // every block but Go and Status probes; G38.2 refuses to start on a touched input
+    if (machine.touch !== TOUCH_NONE && !['go', 'status'].includes(id)) say('An input already reads touched: the probe move will refuse to start (ALARM 4).', 'warning');
+    else say(null);
+    render();
+};
+document.querySelectorAll('[data-tc]').forEach((b) => b.addEventListener('click', () => toolChangeStep(b.dataset.tc)));
+$('tc-resume').addEventListener('click', () => {
+    if (!link || !canResume(ui.m6, referenceState(ui.reference)) || !clickable()) return;
+    // what CNCjs's own toolbar Resume sends
+    link.command('gcode:resume');
+    ui.m6 = m6After(ui.m6, { type: 'resume' });
+    ui.tcDone = 'none';
+    say('Program resumed.', 'info');
+    render();
+});
+
+// Controller lines that end or fail a block.
+const CONTROLLER_FAULT = /^(ALARM|error):/i;
 
 // Grbl, grblHAL and FluidNC greet with this after a reset (Ctrl-X).
 const RESET_BANNER = /^Grbl(HAL)? \d/i;
@@ -613,6 +921,9 @@ function onCncjs(name, ...args) {
     if (name === 'serialport:close') {
         machine = { ...machine, portState: 'closed', activeState: null, touch: TOUCH_NONE };
         abortToolLengthStep('The port closed.');
+        abortToolChangeStep('The port closed.', 'close');
+        ui.m6 = m6After(ui.m6, { type: 'reset' });
+        ui.reference = emptyReference();
     }
     if (name === 'controller:settings') {
         machine = { ...machine, settings: args[1] ?? { settings: {} } };
@@ -633,18 +944,38 @@ function onCncjs(name, ...args) {
         setMachinePosition(machine.mpos);
         const watching = ui.run === 'open' || ui.toolLength === 'started';
         if (watching) ui.connectivity = connectivityAfter({ connectivityTest: settings.probe.connectivityTest, confirmed: ui.connectivity, touch: machine.touch });
+        followToolChangeTouch(machine.touch);
     }
-    if (name === 'controller:state' && machine.activeState === 'Alarm') abortToolLengthStep('The machine went into alarm.');
+    if (name === 'controller:state' && machine.activeState === 'Alarm') {
+        abortToolLengthStep('The machine went into alarm.');
+        abortToolChangeStep('The machine went into alarm.', 'alarm');
+        ui.m6 = m6After(ui.m6, { type: 'interrupted' });
+    }
     if (name === 'serialport:read') {
-        // every controller line comes here; only a reset banner matters
-        if (!RESET_BANNER.test(String(args[0] ?? ''))) return;
-        abortToolLengthStep('The controller was reset.');
+        // every controller line comes here: $# offsets, alarms, errors and the reset banner
+        const line = String(args[0] ?? '').trim();
+        const reference = referenceAfter(ui.reference, line, mmPerReportUnit());
+        const fault = CONTROLLER_FAULT.test(line) && ui.tcAction !== 'none';
+        const reset = RESET_BANNER.test(line);
+        if (reference === ui.reference && !fault && !reset) return;
+        ui.reference = reference;
+        if (fault) abortToolChangeStep(`The controller answered "${line}".`, /^ALARM/i.test(line) ? 'alarm' : 'error');
+        if (reset) {
+            abortToolLengthStep('The controller was reset.');
+            abortToolChangeStep('The controller was reset.', 'reset');
+            ui.m6 = m6After(ui.m6, { type: 'interrupted' });
+        }
     }
     if (name === 'workflow:state') machine = { ...machine, workflowState: args[0] };
+    if (name === 'sender:status') machine = { ...machine, sender: args[0] ?? null };
+    if (name === 'workflow:state' || name === 'sender:status') {
+        ui.m6 = m6After(ui.m6, { type: 'observe', workflowState: machine.workflowState, pause: m6PauseOf(machine.workflowState, machine.sender) });
+    }
     if (name === 'feeder:status') {
         const status = args[0] ?? {};
         machine = { ...machine, feeder: status.queue > 0 || status.pending ? 'busy' : 'idle' };
         followToolLengthFeed(machine.feeder);
+        followToolChangeFeed(machine.feeder);
     }
     render();
 }
@@ -656,6 +987,13 @@ function usePort(port) {
     ui.run = 'closed';
     ui.toolLength = 'ready';
     ui.tlPending = 'none';
+    // another machine: nothing read or measured on this one carries over
+    ui.tcAction = 'none';
+    ui.tcPhase = 'none';
+    ui.tcDone = 'none';
+    ui.tcResult = null;
+    ui.reference = emptyReference();
+    ui.m6 = initialM6();
     machine = { ...NO_MACHINE, port, link: port ? 'connecting' : 'no-port' };
     syncMachineStore();
     setMachinePosition({});

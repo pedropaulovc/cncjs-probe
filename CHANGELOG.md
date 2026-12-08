@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
+- New **Tool change** mode, next to Zero and Tool length: the setter-reference
+  workflow for FluidNC 4.x. Work Z0 lives in G54 Z and the setter reference in
+  G59.3 (X = copy of G54 Z, Y = 1 = stored, Z = R). Buttons for the setter
+  press test, Z zero + setter reference (3D probe only), setter reference with
+  the current tool, go to tool change, measure tool, setter check and status.
+  With the default settings each sends the same G-code as the CNCjs macros it
+  replaces, validated on the machine; the interlock, the latched trigger height
+  (`#5063`) and the tap gates stay in the controller's G-code.
+- While a block runs the widget prompts for the stylus tap, the setter press and
+  the tool swap next to the live touch indicator, and says whether the setter or
+  the 3D probe fired in the press test. Alarms and error lines end the step with
+  what they most likely mean.
+- A Reference panel reads the `$#` reply: work Z0, setter reference R, TLO, and
+  whether the reference is OK, stale, missing or not read yet. After Measure it
+  shows the previous and new work Z0 and how much longer or shorter the tool is.
+- A program paused at `M6` (Tool Change Policy "Ignore M6 commands") gets a
+  panel with Go to tool change, Measure tool and **Resume program**. Resume
+  program sends `gcode:resume` and is only enabled after a measurement in that
+  pause with the reference OK. CNCjs's own toolbar Resume is not gated.
+- Settings for the setter position, travel and swap Z, search distances and
+  feeds, back-off and tap gate, in machine mm, checked together (swap Z at or
+  below travel Z, both inside Z travel).
+
 ## [0.1.2] - 2026-11-20
 
 - Tool length mode hides the touch plate selector and everything that only

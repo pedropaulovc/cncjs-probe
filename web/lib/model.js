@@ -25,6 +25,7 @@ import {
     offersAutoAndTip,
 } from './probe-options.js';
 import createWizard from './probe-tool-length.js';
+import { DEFAULT_TOOL_CHANGE } from './setter-reference.js';
 import { positionsInMm } from './cncjs-adapt.js';
 import { get, getState } from './machine-store.js';
 import { convertToImperial, in2mm } from './units.js';
@@ -32,7 +33,7 @@ import { convertToImperial, in2mm } from './units.js';
 export const STORAGE_KEY = 'cncjs-probe:settings';
 
 export const defaultSettings = () => ({
-    mode: 'zero', // 'zero' | 'toolLength'
+    mode: 'zero', // 'zero' | 'toolLength' | 'toolChange'
     probeProfile: structuredClone(DEFAULT_PROBE_PROFILE),
     probe: structuredClone(DEFAULT_PROBE_SETTINGS),
     tools: structuredClone(DEFAULT_TOOLS),
@@ -49,6 +50,8 @@ export const defaultSettings = () => ({
     zRange: 'grbl',
     // Units of the preview while no machine reports its own.
     previewUnits: METRIC_UNITS,
+    // Tool change mode's setter-reference workflow, machine mm and mm/min.
+    toolChange: { ...DEFAULT_TOOL_CHANGE },
 });
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);

@@ -658,3 +658,144 @@ test('embedded in CNCjs, a finished wizard survives Stop, alarms and status line
         await page.ctx.close();
     }
 });
+
+test('tool change mode previews the setter blocks and checks its settings together', async () => {
+    const { ctx, page, errors } = await standalone();
+    try {
+        await page.getByRole('button', { name: 'Tool change', exact: true }).click();
+        // its tap gates replace the connection test; no touch plate
+        assert.equal(await page.getByLabel('Connection test').isVisible(), false);
+        assert.equal(await page.getByLabel('Touch plate').isVisible(), false);
+        assert.equal(await page.getByTestId('touch-status').isVisible(), true);
+        const code = () => page.locator('#gcode').innerText();
+        assert.match(await code(), /; Measure tool\nM5\nG21 G94 G90 G49 G54\nG53 G0 Z-5\no100 if \[\[#5381 NE #5223\] OR \[#5382 NE 1\]\]\n/);
+        await page.getByText('Settings', { exact: true }).click();
+        assert.deepEqual(await page.locator('#fields label').allInnerTexts(), [
+            'Z max travel ($132) (mm)',
+            'Setter X (mm, machine)', 'Setter Y (mm, machine)', 'Travel Z (mm, machine)', 'Swap Z (mm, machine)',
+            'Setter search (mm)', 'Setter search feed (mm/min)', 'Stock search (mm)', 'Stock search feed (mm/min)',
+            'Slow touch feed (mm/min)', 'Back-off (mm)', 'Tap gate (mm)', 'Tap gate feed (mm/min)',
+        ]);
+        const swapZ = page.getByLabel('Swap Z');
+        await swapZ.fill('-3');
+        assert.equal(await swapZ.getAttribute('aria-invalid'), 'true');
+        assert.match(await page.locator('#tc-note').innerText(), /Swap Z: Must be at or below the travel Z/);
+        assert.equal(await code(), '');
+        // fixing the other field clears both
+        await page.getByLabel('Travel Z').fill('-2');
+        assert.equal(await swapZ.getAttribute('aria-invalid'), null);
+        assert.match(await code(), /\nG53 G0 Z-2\nG53 G0 X-531\.006 Y-150\.781\nG53 G0 Z-3\n/);
+        await page.reload();
+        await page.locator('#gcode').filter({ hasText: 'G53 G0 Z-3' }).waitFor();
+        assert.equal(await page.getByRole('button', { name: 'Tool change', exact: true }).getAttribute('aria-pressed'), 'true');
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+const toolChangeSetup = async () => {
+    const page = await embedded();
+    await page.w.getByRole('button', { name: 'Tool change', exact: true }).click();
+    return {
+        ...page,
+        button: (name) => page.w.getByRole('button', { name, exact: true }),
+        busy: () => page.fire('feeder:status', { hold: false, queue: 12, pending: true }),
+        idle: () => page.fire('feeder:status', { hold: false, queue: 0, pending: false }),
+        reply: async (...lines) => {
+            for (const line of lines) await page.fire('serialport:read', line);
+        },
+        prompt: () => page.w.locator('#tc-prompt-text').innerText(),
+        message: () => page.w.locator('#message').innerText(),
+    };
+};
+
+test('embedded in CNCjs, the setter press test asks for the plunger and tells the setter from the probe', async () => {
+    const { ctx, w, fire, errors, button, busy, idle, prompt, message } = await toolChangeSetup();
+    try {
+        await button('Setter press test').click();
+        assert.match(await prompt(), /^Press the setter plunger now/);
+        assert.equal(await w.locator('#tc-touch').getAttribute('data-touch'), 'none');
+        await busy();
+        // a bumped 3D probe also stops the creep
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'P' }));
+        assert.equal(await prompt(), 'That was the 3D probe, not the setter.');
+        await fire('controller:state', 'Grbl', grblState());
+        await idle();
+        assert.match(await message(), /^The 3D probe stopped Z, not the setter/);
+        await button('Setter press test').click();
+        await busy();
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T' }));
+        assert.equal(await prompt(), 'Setter triggered.');
+        assert.match(await w.locator('#tc-touch').innerText(), /Toolsetter/);
+        await fire('controller:state', 'Grbl', grblState());
+        await idle();
+        assert.equal(await message(), 'Setter press test passed: the toolsetter stopped Z.');
+        assert.equal(await w.locator('#tc-prompt').isVisible(), false);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, a program paused at M6 resumes only after a measurement with the reference OK', async () => {
+    const { ctx, w, fire, emitted, errors, button, busy, idle, reply, prompt, message } = await toolChangeSetup();
+    try {
+        await fire('workflow:state', 'paused');
+        await fire('sender:status', { hold: true, holdReason: { data: 'M6', msg: 'M6 T2' }, sent: 120, total: 900, received: 119 });
+        await w.getByRole('heading', { name: 'Program paused at M6 (M6 T2)' }).waitFor();
+        const resume = button('Resume program');
+        assert.equal(await resume.isDisabled(), true);
+        // no new work Z0 or reference in the middle of a program
+        assert.equal(await button('Z zero + setter reference (3D probe only)').isDisabled(), true);
+        assert.equal(await button('Setter reference with current tool').isDisabled(), true);
+        assert.equal(await button('Measure tool').count(), 1);
+
+        await button('Status').click();
+        await busy();
+        await reply('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]', '[TLO:0.000]', 'ok');
+        await idle();
+        assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'ok');
+        assert.equal(await w.locator('#tc-r').innerText(), '-30.644');
+
+        await button('Go to tool change').click();
+        await busy();
+        await idle();
+        assert.equal(await prompt(), 'Swap the tool, then Measure.');
+        assert.equal(await resume.isDisabled(), true);
+
+        // the interlock stops Measure
+        await button('Measure tool').click();
+        await busy();
+        await reply('ALARM:5 (Probe fail)');
+        await fire('controller:state', 'Grbl', grblState({ activeState: 'Alarm' }));
+        await idle();
+        assert.match(await message(), /Measure tool did not finish\. ALARM 5 right after the interlock/);
+        await fire('controller:state', 'Grbl', grblState());
+        assert.equal(await resume.isDisabled(), true);
+
+        await button('Measure tool').click();
+        await busy();
+        assert.equal(await prompt(), 'Measuring the tool on the setter.');
+        await reply('[G54:0.000,0.000,-165.500]', '[G59.3:-165.500,1.000,-30.644]', 'ok');
+        await idle();
+        assert.equal(await resume.isDisabled(), false);
+        assert.equal(await w.locator('#tc-before').innerText(), '-180.594');
+        assert.equal(await w.locator('#tc-after').innerText(), '-165.500');
+        assert.equal(await w.locator('#tc-diff').innerText(), 'The new tool is 15.094 mm longer than the previous one.');
+
+        // a reference that went stale since locks it again
+        await reply('[G54:0.000,0.000,-160.000]');
+        assert.equal(await resume.isDisabled(), true);
+        await reply('[G54:0.000,0.000,-165.500]');
+        await resume.click();
+        const sent = (await emitted()).filter((e) => e[0] === 'command');
+        assert.deepEqual(sent.at(-1), ['command', 'COM7', 'gcode:resume']);
+        assert.ok(sent.some((e) => e[2] === 'gcode' && e[3].includes('o100 if [[#5381 NE #5223] OR [#5382 NE 1]]')));
+        await fire('workflow:state', 'running');
+        assert.equal(await w.locator('#tc-m6').isVisible(), false);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});

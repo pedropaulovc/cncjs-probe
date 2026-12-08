@@ -20,6 +20,8 @@ body { margin: 0; font: 13px/1.42857 Arial, "Helvetica Neue", Helvetica, sans-se
 .btn-default.active { background: #e6e6e6; border-color: #adadad; box-shadow: inset 0 3px 5px rgba(0, 0, 0, .125); }
 .btn-primary { color: #fff; background: #337ab7; border-color: #2e6da4; }
 .btn-primary:hover { background: #286090; border-color: #204d74; }
+.btn-success { color: #fff; background: #5cb85c; border-color: #4cae4c; }
+.btn-success:hover { background: #449d44; border-color: #398439; }
 .btn-danger { color: #fff; background: #d9534f; border-color: #d43f3a; }
 .btn:disabled { cursor: not-allowed; opacity: .65; box-shadow: none; }
 .btn-group { position: relative; display: inline-block; vertical-align: middle; }
@@ -90,6 +92,13 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
 .steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
 .steps .btn { white-space: normal; padding-left: 4px; padding-right: 4px; }
 .message { font-size: 12px; }
+#tool-change { display: flex; flex-direction: column; gap: 8px; }
+.tc-prompt { display: flex; flex-direction: column; gap: 4px; font-weight: bold; }
+.tc-prompt .touch { font-weight: normal; }
+.kv { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; font-size: 12px; }
+.kv .num { font-family: var(--font-num); text-align: right; }
+#tc-reference[data-state="ok"] #tc-state { color: var(--ok); }
+#tc-reference[data-state="stale"] #tc-state, #tc-reference[data-state="missing"] #tc-state { color: var(--off); }
 </style>
 </head>
 <body>
@@ -102,6 +111,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
   <div class="btn-group seg" role="group" aria-label="Mode">
     <button type="button" class="btn btn-default btn-sm" data-mode="zero">Zero</button>
     <button type="button" class="btn btn-default btn-sm" data-mode="toolLength">Tool length</button>
+    <button type="button" class="btn btn-default btn-sm" data-mode="toolChange">Tool change</button>
   </div>
 
   <div class="row" id="units-row" hidden>
@@ -121,7 +131,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
     <div class="touch grow" id="touch" data-testid="touch-status" data-touch="none" aria-live="polite">
       <span class="lamp" aria-hidden="true"></span><span id="touch-text">No touch</span>
     </div>
-    <label class="row"><input type="checkbox" id="connectivity-test"> Connection test</label>
+    <label class="row" id="connectivity-row"><input type="checkbox" id="connectivity-test"> Connection test</label>
   </div>
 
   <section id="zero" aria-label="Zero">
@@ -191,7 +201,68 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
     <p class="text-muted" id="tl-note" style="margin:6px 0 0;font-size:12px"></p>
   </section>
 
-  <!-- Stops whatever routine the feeder is running, from either mode -->
+  <section id="tool-change" aria-label="Tool change" hidden>
+    <p class="text-muted" style="margin:0;font-size:12px">Measures each tool on a fixed setter against a reference the controller keeps: work Z0 in G54 Z, the setter reference R in G59.3 Z, a copy of G54 Z in G59.3 X, and G59.3 Y = 1 once a reference is stored. Positions are machine mm (Settings). Keep CNCjs's Tool Change Policy on <strong>Ignore M6 commands</strong>.</p>
+
+    <div class="panel" id="tc-m6" role="region" aria-labelledby="tc-m6-title" hidden>
+      <h2 id="tc-m6-title">Program paused at M6</h2>
+      <p id="tc-m6-note"></p>
+      <div class="steps">
+        <button type="button" class="btn btn-primary" data-tc="go">Go to tool change</button>
+        <button type="button" class="btn btn-primary" data-tc="measure">Measure tool</button>
+        <button type="button" class="btn btn-success" id="tc-resume" disabled title="Continues the program (CNCjs gcode:resume). Enabled once a tool was measured in this pause and the reference reads OK.">Resume program</button>
+      </div>
+    </div>
+
+    <div class="alert alert-info tc-prompt" id="tc-prompt" role="status" hidden>
+      <span id="tc-prompt-text"></span>
+      <div class="touch" id="tc-touch" data-touch="none"><span class="lamp" aria-hidden="true"></span><span id="tc-touch-text">No touch</span></div>
+    </div>
+
+    <div class="panel" id="tc-reference" data-state="unknown" role="region" aria-labelledby="tc-reference-title">
+      <h2 id="tc-reference-title">Reference</h2>
+      <div class="kv">
+        <span>Work Z0 (G54 Z)</span><span class="num" id="tc-g54z"></span>
+        <span>Setter reference R (G59.3 Z)</span><span class="num" id="tc-r"></span>
+        <span>Tool length offset (TLO)</span><span class="num" id="tc-tlo"></span>
+        <span>State</span><strong id="tc-state"></strong>
+      </div>
+      <p class="text-muted" id="tc-state-note"></p>
+      <div id="tc-result" hidden>
+        <div class="kv">
+          <span>Previous G54 Z</span><span class="num" id="tc-before"></span>
+          <span>New G54 Z</span><span class="num" id="tc-after"></span>
+        </div>
+        <p id="tc-diff" style="margin-top:4px"></p>
+      </div>
+    </div>
+
+    <div>
+      <p class="lbl">Setup</p>
+      <div class="steps">
+        <button type="button" class="btn btn-default" data-tc="pressTest" title="Daily, before the first tool measurement. Z goes to machine -12 at the current XY, then creeps up until you press the setter plunger. Changes no offsets.">Setter press test</button>
+        <button type="button" class="btn btn-default" data-tc="zeroReference" title="With the 3D probe only, 3-8 mm above the stock: tap the stylus, then it sets work Z0 on the stock and stores the setter reference. A cutter would plunge into the stock.">Z zero + setter reference (3D probe only)</button>
+        <button type="button" class="btn btn-default" data-tc="reference" title="Right after setting work Z0 some other way, with that same tool still in: stores the setter reference.">Setter reference with current tool</button>
+      </div>
+    </div>
+    <div id="tc-change">
+      <p class="lbl">Tool change</p>
+      <div class="steps">
+        <button type="button" class="btn btn-primary" data-tc="go" title="Spindle off, up to the travel Z, over the setter, down to the swap Z.">Go to tool change</button>
+        <button type="button" class="btn btn-primary" data-tc="measure" title="Measures the new tool on the setter and moves work Z0 by the length difference. Stops with ALARM 5 if the reference is stale or missing.">Measure tool</button>
+      </div>
+    </div>
+    <div>
+      <p class="lbl">Checks</p>
+      <div class="steps">
+        <button type="button" class="btn btn-default" data-tc="check" title="Three slow touches on the setter with the current tool. Changes no offsets; the three PRB Z values in the console should agree within 0.01 mm.">Setter check</button>
+        <button type="button" class="btn btn-default" data-tc="status" title="No motion: restores G21 G94 G90 G49, cancels a probe motion mode and reads the probe pins and offsets ($/probe, $#). Run it after any alarm.">Status</button>
+      </div>
+    </div>
+    <p class="text-muted" id="tc-note" style="margin:0;font-size:12px"></p>
+  </section>
+
+  <!-- Stops whatever routine the feeder is running, from any mode -->
   <button type="button" class="btn btn-danger" id="stop" hidden>Stop</button>
 
   <p class="message" id="message" aria-live="polite" hidden></p>
