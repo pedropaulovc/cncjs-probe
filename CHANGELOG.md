@@ -58,7 +58,10 @@
   from the trigger span on a part of known width. The routines run in machine
   mm whatever the machine's units (`G21 G94 G49` … `G90 G0`), with no `%`
   variables and no probe dwell, and never touch Z, G59.3 or the TLO. The Zero
-  settings are in mm. A stored tip diameter is dropped.
+  settings are in mm. A stored tip diameter is dropped. **Slow find** defaults
+  to 30 mm/min (gSender: 75), the feed the default diameter was calibrated at
+  and Tool change's slow touch; the effective diameter has to be calibrated at
+  the Slow find feed.
 - The widget only writes to its page what changed: CNCjs re-measures a Custom
   Widget's frame on every change inside it, and status reports re-render the
   widget several times a second. Zero's G-code is only worked out in Zero.

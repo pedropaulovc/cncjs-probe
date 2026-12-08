@@ -15,7 +15,7 @@
 // ball), measured on a 24.130 mm gauge block.
 export const ZERO_DEFAULTS = {
     connectivityTest: true,
-    probeFeedrate: 75,
+    probeFeedrate: 30,
     probeFastFeedrate: 150,
     retractionDistance: 2,
     direction: 0,

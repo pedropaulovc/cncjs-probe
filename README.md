@@ -165,19 +165,23 @@ length offset are left alone. A routine starts with `G21 G94 G49` and ends in
 `G90 G0`, whatever units the machine was in.
 
 Settings, in mm: **Effective tip diameter** (2.903), **XY retract** (10, how far
-it moves clear of the edge), **Fast find** and **Slow find** (150 and 75
-mm/min) and **Retraction** (2).
+it moves clear of the edge), **Fast find** and **Slow find** (150 and 30
+mm/min, the slow one the same as Tool change's slow touch) and **Retraction**
+(2).
 
 The effective tip diameter is what the ball acts as when the probe triggers: a
-little under its real size, because the stylus bends first. The 2.903 default
-is this machine's WP-500 with its stock M4 × 30 stylus and φ3 ruby ball (it
-mics 3.007). To calibrate it, probe both outer faces of a part of known width W
-(a gauge block or a measured parallel) with **X**, from a left corner and from a
-right corner, and read the trigger X of each slow touch (the `[PRB:…]` line in
-the console, or `(print,X=#5061)`). The effective diameter is the span between
-the two triggers minus W: on a 24.130 mm gauge block the triggers averaged
-−268.973 and −241.940, so 27.033 − 24.130 = 2.903. To check, zero X on the
-left face and touch the right face: work X should read W within 0.01 mm.
+little under its real size, because the stylus bends first, and by how much
+depends on the feed. Calibrate it at the **Slow find** feed, and calibrate again
+if you change that feed: on this machine the same zero read 0.006 mm narrower at
+F75 than at F30. The 2.903 default is this machine's WP-500 with its stock
+M4 × 30 stylus and φ3 ruby ball (it mics 3.007), at F30. To calibrate it, probe
+both outer faces of a part of known width W (a gauge block or a measured
+parallel) with **X**, from a left corner and from a right corner, and read the
+trigger X of each slow touch (the `[PRB:…]` line in the console, or
+`(print,X=#5061)`). The effective diameter is the span between the two triggers
+minus W: on a 24.130 mm gauge block the triggers averaged −268.973 and
+−241.940, so 27.033 − 24.130 = 2.903. To check, zero X on the left face and
+touch the right face: work X should read W within 0.01 mm.
 
 Z is not zeroed here: use Tool change's **Z zero + setter reference**, which sets
 work Z0 with the 3D probe and stores the setter reference in one go.
