@@ -16,15 +16,17 @@
   the tool swap next to the live touch indicator, with the tap wait worked out
   from the tap gate settings, and says whether the setter or the 3D probe fired
   in the press test. If the toolsetter fires during Z zero's tap gate, the widget
-  stops the block before the stock search. An input already touched when a block
-  is sent does not count as the tap. Alarms and error lines end the step with
-  what they most likely mean.
+  stops the block before the stock search; only the gate (until the report after
+  its ack) counts, not Z zero's own setter touch later on. An input already
+  touched when a block is sent does not count as the tap. Alarms and error lines
+  end the step with what they most likely mean; so does a lost connection to
+  CNCjs or a port opened again.
 - A Reference panel reads the `$#` reply: work Z0, setter reference R, TLO, and
   whether the reference is OK, stale, missing or not read yet. After Measure it
   shows the previous and new work Z0 and how much longer or shorter the tool is.
   In Tool change mode the widget reads `$#` by itself when the machine is Idle
-  with no program running (or held at an M6), after joining a port and after a
-  Zero routine changed work offsets.
+  with no program running (or held at an M6) and the controller settings are in
+  (`$13`), after joining or reopening a port and after a Zero routine has run.
 - A program paused at `M6` (Tool Change Policy "Ignore M6 commands") gets a
   panel with Go to tool change, Measure tool and **Resume program**. Resume
   program sends `gcode:resume` and is only enabled after a measurement in that
@@ -43,6 +45,8 @@
   the widget could keep thinking the feeder was busy (CNCjs does not report the
   drain), leaving Stop shown and Probe disabled. The ack of the last line now
   counts as the feeder draining.
+- Fix: a Tool length Start or Probe answered with an `error:` line could count as
+  done once CNCjs's feeder drained; it now ends the step like Stop.
 
 ## [0.1.2] - 2026-11-20
 

@@ -66,8 +66,10 @@ export const toolChangeProblems = (tc, zTravel = DEFAULT_Z_TRAVEL) => {
     for (const key of ['setterSearch', 'setterFeed', 'stockSearch', 'stockFeed', 'slowFeed', 'backOff', 'tapGate', 'tapGateFeed']) {
         if (!problems[key] && v[key] <= 0) problems[key] = 'Must be more than 0.';
     }
-    if (!problems.setterSearch && !problems.swapZ && v.swapZ - v.setterSearch < -zTravel) {
-        problems.setterSearch = `Must end inside Z travel: from the swap Z (${v.swapZ}) at most ${Number((v.swapZ + zTravel).toFixed(3))} mm.`;
+    // compared as sent, 3 decimals: binary floats would reject an exact boundary
+    const searchRoom = Number((v.swapZ + zTravel).toFixed(3));
+    if (!problems.setterSearch && !problems.swapZ && v.setterSearch > searchRoom) {
+        problems.setterSearch = `Must end inside Z travel: from the swap Z (${v.swapZ}) at most ${searchRoom} mm.`;
     }
     if (!problems.backOff && v.backOff >= SLOW_TOUCH) problems.backOff = `Must be less than the ${SLOW_TOUCH} mm slow touch, or the slow touch cannot reach.`;
     if (!problems.tapGate && PRESS_TEST_Z + v.tapGate >= 0) problems.tapGate = `Must be less than ${-PRESS_TEST_Z} mm: the press test creeps up from machine Z ${PRESS_TEST_Z}.`;
@@ -270,7 +272,8 @@ export const m6After = (m6, event) => {
     if (event.type === 'observe') {
         const { workflowState, pause } = event;
         if (pause) {
-            const samePause = m6.pause?.line === pause.line && (m6Active(m6) || m6.state === M6_RESUMED);
+            // a pause CNCjs reported without a line count is never known to be the same one
+            const samePause = pause.line !== null && m6.pause?.line === pause.line && (m6Active(m6) || m6.state === M6_RESUMED);
             // still held at the pause just resumed: CNCjs has not said running yet
             return samePause ? { ...m6, pause } : { state: M6_PAUSED, pause };
         }

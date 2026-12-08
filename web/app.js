@@ -36,6 +36,8 @@ import { embeddingOf, joinPort } from './lib/cncjs.js';
 import {
     BLOCK_CONFIRMING,
     BLOCK_DONE,
+    BLOCK_SENT,
+    BLOCK_WRITTEN,
     BLOCK_MARKER,
     DEFAULT_Z_TRAVEL,
     INTERLOCK_RISE,
@@ -92,7 +94,8 @@ const NO_MACHINE = {
     distance: undefined,
     mpos: {},
     parserstate: null,
-    settings: { settings: {} },
+    // null until CNCjs reports the controller's settings ($13 says what units $# is in)
+    settings: null,
     touch: TOUCH_NONE,
 };
 let machine = { ...NO_MACHINE };
@@ -103,11 +106,13 @@ let link = null;
 // 'none' | 'start-sent' | 'start-running' | 'probe-sent' | 'probe-running'.
 // Tool change: tcAction is the block being followed ('none' or a TC_ACTIONS id),
 // tcBlock how far it got (setter-reference.js blockAfter), tcGateLine its tap
-// gate's index, tcGate 'none' | 'held' (an input already touched when sent) |
-// 'waiting' | 'touched' | 'wrong' (the gate saw the input it waits for, or the
-// other one), tcDone the last block that finished; tcSent what the reference said
-// when it was sent; tcResult the last measurement; reference the controller's
-// last $#; m6 a program held at M6; autoRead 'due' | 'done' (readOffsetsIfDue).
+// gate's index, tcGateWindow when a touch is the tap (followTapGateWindow), tcGate
+// 'none' | 'held' (an input already touched when sent) | 'waiting' | 'touched' |
+// 'wrong' (the gate saw the input it waits for, or the other one), tcWait the tap
+// gate's wait as sent; tcDone the last block that finished; tcSent what the
+// reference said when it was sent; tcResult the last measurement; reference the
+// controller's last $#; m6 a program held at M6; autoRead 'due' | 'done' |
+// 'after-routine' | 'routine-running' (readOffsetsIfDue).
 const ui = {
     run: 'closed',
     connectivity: 'waiting',
@@ -117,7 +122,9 @@ const ui = {
     tcAction: 'none',
     tcBlock: null,
     tcGateLine: -1,
+    tcGateWindow: 'none',
     tcGate: 'none',
+    tcWait: null,
     tcDone: 'none',
     tcSent: { reads: 0, g54z: null },
     tcResult: null,
@@ -473,15 +480,15 @@ const READ_OFFSETS = ['$#'];
 
 const SWAP_PROMPT = 'Swap the tool, then Measure.';
 // What the operator does while a block runs, by action and tcGate ('waiting' uses
-// `sent`). tc: the tool change settings.
+// `sent`). wait: the tap gate's longest wait in seconds, as sent.
 const TC_PROMPTS = {
     pressTest: {
-        sent: (tc) => `Press the setter plunger now. Z creeps up for about ${tapGateSeconds(tc)} s; no press = ALARM 5.`,
+        sent: (wait) => `Press the setter plunger now. Z creeps up for about ${wait} s; no press = ALARM 5.`,
         touched: () => 'Setter triggered.',
         wrong: () => 'That was the 3D probe, not the setter.',
     },
     zeroReference: {
-        sent: (tc) => `Tap the stylus now. Z creeps up for about ${tapGateSeconds(tc)} s; no tap = ALARM 5.`,
+        sent: (wait) => `Tap the stylus now. Z creeps up for about ${wait} s; no tap = ALARM 5.`,
         touched: () => 'Tap seen: probing the stock, then the setter.',
     },
     reference: { sent: () => 'Measuring the setter reference.' },
@@ -494,7 +501,7 @@ const tcPrompt = () => {
     if (ui.tcAction !== 'none') {
         const prompts = TC_PROMPTS[ui.tcAction] ?? {};
         const prompt = ['touched', 'wrong'].includes(ui.tcGate) ? prompts[ui.tcGate] : prompts.sent;
-        return prompt?.(settings.toolChange) ?? null;
+        return prompt?.(ui.tcWait) ?? null;
     }
     if (ui.tcDone === 'go' || ui.m6.state === M6_PARKED) return SWAP_PROMPT;
     return null;
@@ -793,7 +800,8 @@ function otherRoutineSent({ setsWorkZero }) {
     if (!setsWorkZero) return;
     ui.reference = emptyReference();
     ui.tcResult = null;
-    ui.autoRead = 'due';
+    // read $# again once the routine has run: not queued behind it in the feeder
+    ui.autoRead = 'after-routine';
 }
 
 // The wizard advances when a step is sent. A step that then does not finish (Stop,
@@ -832,23 +840,37 @@ const TC_ALARM_HINTS = {
     check: () => 'ALARM 5 in a setter search means nothing triggered: check the tool is over the setter, then run the Setter press test.',
 };
 
+// What to do after a block that did not finish, by why it stopped.
+const TC_AFTER = {
+    alarm: 'Unlock if needed, then run Status before any jog, MDI line or other step.',
+    error: 'Unlock if needed, then run Status before any jog, MDI line or other step.',
+    disconnect: 'Check where the machine is and what the console says, then run Status before any other step.',
+};
+
+// No block is followed any more.
+function clearToolChangeBlock() {
+    ui.tcAction = 'none';
+    ui.tcBlock = null;
+    ui.tcGateLine = -1;
+    ui.tcGateWindow = 'none';
+    ui.tcGate = 'none';
+}
+
 // A tool change block that does not finish (Stop, alarm, error line, reset, port
-// closed) stored nothing the widget can trust. kind: 'stop' | 'alarm' | 'error' |
-// 'reset' | 'close'. Returns whether a block was interrupted.
+// closed, CNCjs connection lost) stored nothing the widget can trust. kind:
+// 'stop' | 'alarm' | 'error' | 'reset' | 'close' | 'disconnect'. Returns whether
+// a block was interrupted.
 function abortToolChangeStep(why, kind) {
     if (ui.tcAction === 'none') return false;
     const action = ui.tcAction;
-    ui.tcAction = 'none';
-    ui.tcBlock = null;
-    ui.tcGate = 'none';
+    clearToolChangeBlock();
     const hint = kind === 'alarm' ? TC_ALARM_HINTS[action]?.(settings.toolChange) : null;
-    const after = kind === 'alarm' || kind === 'error' ? 'Unlock if needed, then run Status before any jog, MDI line or other step.' : null;
-    say([why, `${TC_ACTIONS[action].label} did not finish.`, hint, after].filter(Boolean).join(' '), 'warning');
+    say([why, `${TC_ACTIONS[action].label} did not finish.`, hint, TC_AFTER[kind]].filter(Boolean).join(' '), 'warning');
     return true;
 }
 
-// Stop, an alarm, a failed block or a reset: the head may not be where Go left it,
-// nor G54 what Measure set, whether or not a block was running.
+// Stop, an alarm, a failed block, a reset or a lost connection: the head may not
+// be where Go left it, nor G54 what Measure set, whether or not a block was running.
 function interruptToolChange(why, kind) {
     ui.tcDone = 'none';
     ui.m6 = m6After(ui.m6, { type: 'interrupted' });
@@ -863,20 +885,41 @@ function followToolChangeBlock(event) {
     const before = ui.tcBlock;
     ui.tcBlock = blockAfter(ui.tcBlock, event);
     if (ui.tcBlock === before) return false;
+    followTapGateWindow();
     if (ui.tcBlock.phase === BLOCK_CONFIRMING && before.phase !== BLOCK_CONFIRMING) link?.command('statusreport');
     if (ui.tcBlock.phase === BLOCK_DONE) finishToolChangeStep();
     return true;
 }
 
-// A tap gate block: the first touch seen once the gate line is out says which
-// input fired. An input already touched when the block was sent ('held') has to
-// read untouched first (the controller refuses that probe move anyway, ALARM 4).
-// CNCjs reports status about every 250 ms, so a quick tap may not be seen at all.
+// tcGateWindow: when a touch is the tap. 'none' (no gate, or not written yet) ->
+// 'open' (the gate line is out) -> 'closing' (it was acked: the controller acks
+// it when the creep stops, and the feeder writes the next line) -> 'closed'
+// after the next status report, which may still show the tap held. Later probe
+// moves in the block, such as Z zero's setter touch, are not the tap.
+function followTapGateWindow() {
+    if (ui.tcGateLine < 0) return;
+    const block = ui.tcBlock;
+    const out = block.written > ui.tcGateLine;
+    // the feeder writes the next line on the gate's ack; a last line's ack moves the block past written
+    const acked = ui.tcGateLine === block.lines - 1
+        ? ![BLOCK_SENT, BLOCK_WRITTEN].includes(block.phase)
+        : block.written > ui.tcGateLine + 1;
+    if (ui.tcGateWindow === 'none' && out) ui.tcGateWindow = 'open';
+    if (ui.tcGateWindow === 'open' && acked) ui.tcGateWindow = 'closing';
+}
+
+// A tap gate block: the first touch seen while the gate is open (or in the report
+// right after it closed) says which input fired. An input already touched when
+// the block was sent ('held') has to read untouched first (the controller refuses
+// that probe move anyway, ALARM 4). CNCjs reports status about every 250 ms, so a
+// quick tap may not be seen at all.
 function followToolChangeTouch(touch) {
     const gate = TC_ACTIONS[ui.tcAction]?.gate;
     if (!gate) return;
     if (ui.tcGate === 'held' && touch === TOUCH_NONE) ui.tcGate = 'waiting';
-    if (ui.tcGate !== 'waiting' || touch === TOUCH_NONE || ui.tcBlock.written <= ui.tcGateLine) return;
+    if (!['open', 'closing'].includes(ui.tcGateWindow)) return;
+    if (ui.tcGateWindow === 'closing') ui.tcGateWindow = 'closed';
+    if (ui.tcGate !== 'waiting' || touch === TOUCH_NONE) return;
     ui.tcGate = touch === gate || touch === TOUCH_BOTH ? 'touched' : 'wrong';
     // Z zero's tap gate proves the 3D probe before it searches toward the stock;
     // the setter firing proves nothing, so the search must not start
@@ -892,9 +935,7 @@ function finishToolChangeStep() {
     // a $# reply read after the block was sent
     const fresh = ui.reference.reads > ui.tcSent.reads;
     const reference = fresh ? referenceState(ui.reference) : REFERENCE_UNKNOWN;
-    ui.tcAction = 'none';
-    ui.tcBlock = null;
-    ui.tcGate = 'none';
+    clearToolChangeBlock();
     // reading the offsets moves nothing
     if (action === 'read') return;
     ui.tcDone = action;
@@ -921,11 +962,15 @@ function startBlock(id, lines) {
     blocksSent += 1;
     const marker = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${blocksSent}`;
     if (!send(lines, { [BLOCK_MARKER]: marker })) return false;
+    clearToolChangeBlock();
     ui.tcAction = id;
     ui.tcBlock = sentBlock(marker, lines.length);
-    ui.tcGateLine = tapGateLine(lines);
-    ui.tcGate = 'none';
-    if (TC_ACTIONS[id].gate) ui.tcGate = machine.touch === TOUCH_NONE ? 'waiting' : 'held';
+    if (TC_ACTIONS[id].gate) {
+        ui.tcGateLine = tapGateLine(lines);
+        ui.tcGate = machine.touch === TOUCH_NONE ? 'waiting' : 'held';
+        // what the prompt says is what was sent, whatever the settings say later
+        ui.tcWait = tapGateSeconds(settings.toolChange);
+    }
     ui.tcSent = { reads: ui.reference.reads, g54z: ui.reference.g54?.[2] ?? null };
     return true;
 }
@@ -945,10 +990,15 @@ const toolChangeStep = (id) => {
 
 // In Tool change mode the Reference panel is filled in by reading $# once the
 // machine is Idle with no program running (or held at an M6), after joining a
-// port and after a Zero routine changed work offsets. Returns whether it sent.
+// port and after a Zero routine changed work offsets. It waits for the controller
+// settings, which say whether $# is in inches ($13). Returns whether it sent.
 function readOffsetsIfDue() {
-    if (settings.mode !== 'toolChange' || ui.autoRead !== 'due' || !clickable()) return false;
-    if (machine.workflowState !== 'idle' && !m6Active(ui.m6)) return false;
+    // a Zero routine is read after once the machine was seen moving and is Idle again
+    if (ui.autoRead === 'after-routine' && machine.activeState && machine.activeState !== 'Idle') ui.autoRead = 'routine-running';
+    if (ui.autoRead === 'routine-running' && machine.activeState === 'Idle') ui.autoRead = 'due';
+    if (settings.mode !== 'toolChange' || ui.autoRead !== 'due' || !machine.settings || !clickable()) return false;
+    // CNCjs sends no workflow:state when a port is opened again: null is idle
+    if (![null, 'idle'].includes(machine.workflowState) && !m6Active(ui.m6)) return false;
     if (!startBlock('read', READ_OFFSETS)) return false;
     ui.autoRead = 'done';
     return true;
@@ -963,9 +1013,6 @@ $('tc-resume').addEventListener('click', () => {
     say('Program resumed.', 'info');
     render();
 });
-
-// Controller lines that end or fail a block.
-const CONTROLLER_FAULT = /^(ALARM|error):/i;
 
 // Grbl, grblHAL and FluidNC greet with this after a reset (Ctrl-X).
 const RESET_BANNER = /^Grbl(HAL)? \d/i;
@@ -1038,10 +1085,14 @@ function onCncjs(name, ...args) {
     if (name === 'link') {
         const [state, message] = args;
         machine = { ...machine, link: state, linkMessage: message };
+        // while the socket is down CNCjs's writes and acks for a block are lost
+        if (state !== 'joined' && ui.tcAction !== 'none') interruptToolChange('The connection to CNCjs was lost.', 'disconnect');
     }
     if (name === 'serialport:open') {
         machine = { ...machine, portState: 'open' };
         ui.autoRead = 'due';
+        // the port was opened again under a block: its acks went to the old connection
+        if (ui.tcAction !== 'none') interruptToolChange('The port was opened again.', 'disconnect');
     }
     if (name === 'serialport:close') {
         // nothing CNCjs or the controller said about the closed port stands
@@ -1090,11 +1141,15 @@ function onCncjs(name, ...args) {
         const reference = referenceAfter(ui.reference, line, mmPerReportUnit());
         // an alarm, whatever raised it, or a line of a followed block that failed
         const alarm = /^ALARM:/i.test(line);
-        const fault = alarm || (/^error:/i.test(line) && ui.tcAction !== 'none');
+        const failed = /^error:/i.test(line);
+        const fault = alarm || (failed && ui.tcAction !== 'none');
+        const tlFault = failed && ui.tlPending !== 'none';
         const reset = RESET_BANNER.test(line);
         const drained = feederDrainedBy(line);
-        if (reference === ui.reference && !fault && !reset && !drained && ui.tcAction === 'none') return;
+        if (reference === ui.reference && !fault && !tlFault && !reset && !drained && ui.tcAction === 'none') return;
         ui.reference = reference;
+        // before the drain below, which would take a failed last line for a finished step
+        if (tlFault) abortToolLengthStep(`The controller answered "${line}".`);
         if (drained) {
             machine = { ...machine, feeder: 'idle', feederQueue: 0 };
             followToolLengthFeed(machine.feeder);
@@ -1129,9 +1184,7 @@ function usePort(port) {
     ui.toolLength = 'ready';
     ui.tlPending = 'none';
     // another machine: nothing read or measured on this one carries over
-    ui.tcAction = 'none';
-    ui.tcBlock = null;
-    ui.tcGate = 'none';
+    clearToolChangeBlock();
     ui.tcDone = 'none';
     ui.tcResult = null;
     ui.reference = emptyReference();

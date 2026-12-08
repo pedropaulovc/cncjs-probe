@@ -129,6 +129,8 @@ test('settings validation', () => {
     // the setter search must end inside Z travel: -85 - 271 = -356
     assert.deepEqual(problems({ setterSearch: 271 }), {});
     assert.deepEqual(Object.keys(problems({ setterSearch: 271.001 })), ['setterSearch']);
+    // the exact boundary holds whatever binary floats make of it: -85.2 - 114.9 = -200.10000000000002
+    assert.deepEqual(problems({ swapZ: -85.2, setterSearch: 114.9 }, 200.1), {});
     // the Z range follows the controller's $132
     assert.deepEqual(Object.keys(problems({ swapZ: -85 }, 80)), ['swapZ']);
     assert.match(problems({ swapZ: -4 }).swapZ, /at or below the travel Z/);
@@ -204,6 +206,9 @@ test('M6: a new pause starts over; repeated reports of the same pause do not', (
     const again = run([{ type: 'observe', workflowState: 'running', pause: null }, pausedAt(PAUSE_B)], resumed);
     assert.equal(again.state, M6_PAUSED);
     assert.equal(canResume(again, 'ok'), false);
+    // a pause reported without a line count is never the same pause
+    const unnumbered = run([pausedAt({ line: null, msg: 'M6' }), { type: 'done', action: 'measure', reference: 'ok' }]);
+    assert.equal(run([pausedAt({ line: null, msg: 'M6' })], unnumbered).state, M6_PAUSED);
 });
 
 test('M6: stopping the program or closing the port resets', () => {

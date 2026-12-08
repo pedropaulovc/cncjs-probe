@@ -90,16 +90,21 @@ reports status about every 250 ms, so a page-side check could miss a quick tap.
 
 While a block runs the widget says what to do ("Tap the stylus now", "Press the
 setter plunger now", "Swap the tool, then Measure") next to the live touch
-indicator; the tap wait it states follows the tap gate settings. If the
-toolsetter fires during Z zero's tap gate instead of the 3D probe, the widget
-stops the block (feed hold) before the stock search, since the probe is not
-proven. A step counts as done once the controller acked its last line and a
-status report after that reads Idle. Nothing else starts until then.
+indicator; the tap wait it states is worked out from the tap gate settings when
+the block is sent. If the toolsetter fires during Z zero's tap gate instead of
+the 3D probe, the widget stops the block (feed hold) before the stock search,
+since the probe is not proven. Only the gate counts as the tap: from its line
+being sent until the first status report after its ack, so Z zero's later
+setter touch is never taken for it. A step counts as done once the controller
+acked its last line and a status report after that reads Idle. Nothing else
+starts until then; a lost connection to CNCjs or a port opened again ends the
+step, saying so.
 
 The **Reference** panel reads the `$#` reply every block ends with (Status sends
 it too, and the widget reads `$#` by itself in Tool change mode once the machine
-is Idle with no program running or held at an M6, after joining a port and after
-a Zero routine): work Z0 (G54 Z), R (G59.3 Z), the TLO and the state: **OK**,
+is Idle with no program running or held at an M6, and the controller settings
+are in, after joining a port and after a Zero routine has run): work Z0 (G54 Z),
+R (G59.3 Z), the TLO and the state: **OK**,
 **Stale** (G59.3 X is not G54 Z, to 3 decimals: work Z0 was changed after the
 reference), **Missing** (G59.3 Y is not 1) or **Unknown** (not read yet). After
 Measure it shows the previous and new G54 Z and how much longer or shorter the

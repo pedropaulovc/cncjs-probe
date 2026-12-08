@@ -78,9 +78,12 @@ const grblState = ({ activeState = 'Idle', pinState = '', units = 'G21' } = {}) 
     parserstate: { modal: { motion: 'G0', wcs: 'G54', plane: 'G17', units, distance: 'G90', feedrate: 'G94', program: 'M0', spindle: 'M5', coolant: 'M9' }, tool: '0', feedrate: '1000', spindle: '0' },
 });
 
-async function embedded({ settings = { settings: { $10: '1' } }, widget } = {}) {
+// settings: what controller:settings reports (null: not reported yet); saved: the
+// widget's stored settings.
+async function embedded({ settings = { settings: { $10: '1' } }, widget, saved } = {}) {
     const ctx = await browser.newContext({ viewport: { width: 1000, height: 1500 } });
     await serveWidget(ctx, OPEN_PORT);
+    if (saved) await ctx.addInitScript((value) => localStorage.setItem('cncjs-probe:settings', value), JSON.stringify(saved));
     const host = await ctx.newPage();
     const errors = [];
     host.on('pageerror', (e) => errors.push(e.message));
@@ -93,7 +96,7 @@ async function embedded({ settings = { settings: { $10: '1' } }, widget } = {}) 
         await w.locator('#status').filter({ hasText: 'COM7' }).waitFor();
         await host.waitForFunction(() => window.frames[0]?.__emitted?.some((e) => e[0] === 'open'));
         await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
-        await fire('controller:settings', 'Grbl', settings);
+        if (settings) await fire('controller:settings', 'Grbl', settings);
         await fire('controller:state', 'Grbl', grblState());
         await fire('workflow:state', 'idle');
     }
@@ -604,11 +607,13 @@ test('embedded in CNCjs, Stop during Start sends the wizard back to Start', asyn
     }
 });
 
-test('embedded in CNCjs, a Probe step cut short by Stop, alarm or reset keeps Start and asks to probe again', async () => {
+test('embedded in CNCjs, a Probe step cut short by Stop, alarm, reset or a failed line keeps Start and asks to probe again', async () => {
     const interruptions = {
         stop: async (page) => page.stop.click(),
         alarm: async (page) => page.fire('controller:state', 'Grbl', grblState({ activeState: 'Alarm' })),
         reset: async (page) => page.fire('serialport:read', 'Grbl 4.1 [FluidNC v4.1.1 (wifi) \'$\' for help]'),
+        // the last line fails: its error ack also drains CNCjs's feeder
+        error: async (page) => page.fire('serialport:read', 'error:20'),
     };
     for (const [how, interrupt] of Object.entries(interruptions)) {
         const page = await wizardSetup();
@@ -905,11 +910,15 @@ test('embedded in CNCjs, Tool change reads $# by itself once, and again after a 
         await w.getByLabel('Connection test').uncheck();
         await w.getByRole('button', { name: 'Probe', exact: true }).click();
         await w.getByRole('button', { name: 'Start probe' }).click();
-        await fire('feeder:status', { hold: false, holdReason: null, queue: 0, pending: true, changed: true });
+        // switching before CNCjs reports the routine busy queues nothing behind it
         await w.getByRole('button', { name: 'Tool change', exact: true }).click();
         assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'unknown');
-        // read once the routine is acked
         assert.equal((await sentBlocks(page)).length, 2);
+        await fire('feeder:status', { hold: false, holdReason: null, queue: 0, pending: true, changed: true });
+        await fire('controller:state', 'Grbl', grblState({ activeState: 'Run' }));
+        await fire('controller:state', 'Grbl', grblState());
+        assert.equal((await sentBlocks(page)).length, 2);
+        // read once the routine is acked and the machine is Idle
         await fire('serialport:read', 'ok');
         assert.deepEqual((await sentBlocks(page)).at(-1), ['$#']);
         // while that block is followed nothing else can start
@@ -1034,6 +1043,9 @@ test('embedded in CNCjs, Z zero stops if the toolsetter fires in its tap gate, a
         await fire('controller:state', 'Grbl', grblState({ pinState: 'T' }));
         await start('Z zero + setter reference (3D probe only)');
         assert.equal(await prompt(), 'Tap the stylus now. Z creeps up for about 25 s; no tap = ALARM 5.');
+        // the prompt says what was sent, whatever the settings say later
+        await w.getByLabel('Tap gate feed').fill('10');
+        assert.match(await prompt(), /about 25 s/);
         await feeder.through(2);
         await feeder.step({ ack: false });
         await fire('controller:state', 'Grbl', grblState({ pinState: 'T', activeState: 'Run' }));
@@ -1044,6 +1056,91 @@ test('embedded in CNCjs, Z zero stops if the toolsetter fires in its tap gate, a
         assert.deepEqual(sent.slice(-2), ['feeder:stop', 'feedhold']);
         assert.match(await message(), /^The toolsetter fired during the tap gate, not the 3D probe.*stopped before the stock search/);
         assert.equal(await w.locator('#tc-prompt').isVisible(), false);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, Z zero ignores its own setter touch after a tap gate whose tap was missed', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, fire, errors, feeder, start, reply, prompt, message } = page;
+    try {
+        await start('Z zero + setter reference (3D probe only)');
+        // the tap came and went between status reports: the gate line is acked unseen
+        await feeder.through(3);
+        await feeder.step();
+        await fire('controller:state', 'Grbl', grblState({ activeState: 'Run' }));
+        // the deliberate setter touch, much later in the block
+        await feeder.through(13);
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T', activeState: 'Run' }));
+        assert.match(await prompt(), /^Tap the stylus now/);
+        const commands = (await page.emitted()).filter((e) => e[0] === 'command').map((e) => e[2]);
+        assert.equal(commands.includes('feedhold'), false);
+        await fire('controller:state', 'Grbl', grblState({ activeState: 'Run' }));
+        await feeder.through(feeder.total() - 1);
+        await feeder.step({ replies: ['[G54:0.000,0.000,-178.581]', '[G59.3:-178.581,1.000,-30.650]'] });
+        await reply(IDLE_REPORT);
+        assert.equal(await message(), 'Work Z0 and setter reference stored.');
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+// Waits for an asynchronous condition (rejoining CNCjs); returns whether it held.
+const until = async (check) => {
+    for (let i = 0; i < 100 && !(await check()); i += 1) await new Promise((r) => setTimeout(r, 20));
+    return check();
+};
+
+test('embedded in CNCjs, a lost connection or a reopened port ends the block in flight', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, fire, errors, feeder, start, button, message } = page;
+    try {
+        await start('Go to tool change');
+        await feeder.through(2);
+        await fire('disconnect');
+        assert.match(await message(), /^The connection to CNCjs was lost\. Go to tool change did not finish\. Check where the machine is/);
+        await fire('connect');
+        await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
+        // once joined again the port is read again, then everything is free
+        assert.equal(await until(async () => (await sentBlocks(page)).length === 3), true);
+        await feeder.take();
+        assert.deepEqual(feeder.lines(), ['$#']);
+        await feeder.step({ replies: OFFSETS });
+        await fire('serialport:read', IDLE_REPORT);
+        assert.equal(await button('Status').isDisabled(), false);
+
+        await start('Status');
+        await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
+        assert.match(await message(), /^The port was opened again\. Status did not finish/);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, the automatic $# waits for the controller settings and follows a reopened port', async () => {
+    const page = await embedded({ settings: null, saved: { mode: 'toolChange' } });
+    const { ctx, w, fire, errors } = page;
+    try {
+        // Idle, but $13 is not known: $# could be in inches
+        assert.deepEqual(await sentBlocks(page), []);
+        await fire('controller:settings', 'Grbl', { settings: { $13: '1' } });
+        assert.deepEqual(await sentBlocks(page), [['$#']]);
+        const feeder = cncjsFeeder(page);
+        await feeder.take();
+        await feeder.step({ replies: ['[G54:0.000,0.000,-7.1100]', '[G59.3:-7.1100,0.0394,-1.2065]'] });
+        await fire('serialport:read', IDLE_REPORT);
+        assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'ok');
+        assert.equal(await w.locator('#tc-g54z').innerText(), '-180.594');
+        // CNCjs sends no workflow:state when the port is opened again on an idle machine
+        await fire('serialport:close', { port: 'COM7' });
+        await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
+        assert.equal((await sentBlocks(page)).length, 1);
+        await fire('controller:state', 'Grbl', grblState());
+        assert.equal((await sentBlocks(page)).length, 2);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
