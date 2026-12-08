@@ -11,26 +11,23 @@ cncjs-probe ports code and images from gSender by Sienci Labs Inc.
   `LICENSE`)
 
 Each ported file starts with a header naming its upstream path. All were ported
-from TypeScript/React to plain browser JavaScript and cut down to the 3D probe's
-XY, X and Y routines; the G-code they produce is unchanged, which
-`test/parity.test.mjs` checks against the upstream sources.
+from TypeScript/React to plain browser JavaScript.
 
 | cncjs-probe | gSender (`src/app/src/...` unless noted) |
 | --- | --- |
-| `web/lib/probing.js` | `lib/Probing.ts` |
-| `web/lib/constants.js` | `constants/index.ts` (the constants the 3D probe routines use) |
-| `web/lib/units.js` | `lib/units.ts` (unit conversions) |
-| `web/lib/soft-limits.js` | `lib/SoftLimits.js` |
-| `web/lib/probe-options.js` | `features/Probe/index.tsx` (routines, options, Run gating), `store/defaultState/index.ts` (defaults), `src/server/controllers/Grbl/GrblController.js` (`gcode:safe`) |
+| `web/lib/zero.js` | the moves of the 3D probe's XY, X and Y routines in `lib/Probing.ts` (rewritten; see below) |
+| `web/lib/constants.js` | `constants/index.ts` (the constants the Run gating uses) |
+| `web/lib/probe-options.js` | `features/Probe/index.tsx` (Run gating) |
 | `web/app.js`, `web/index.html` | the Zero mode follows `features/Probe/Probe.tsx`, `RunProbe.tsx`, `ProbeCircuitStatus.tsx`, `ProbeImage.tsx` and the Probe section of `features/Config/assets/SettingsMenu.ts` |
 | `web/assets/3D-*.gif` | `features/Probe/assets/3D-X.gif`, `3D-XY.gif`, `3D-Y.gif` (unmodified) |
 
-Changes from gSender: only the 3D probe's XY, X and Y routines are kept, and the
-values they only write into their preamble (Z probe distance, final Z retract,
-Z offset, probe movement speed) are gSender's defaults; touch detection also
-counts the toolsetter input (`Pn:T`); the widget talks to CNCjs over its
-socket.io; settings live in the browser's local storage. The Tool change mode is
-not from gSender.
+Changes from gSender: only the 3D probe's XY, X and Y routines are kept. They
+keep gSender's moves but set work X/Y with `G10 L2 P1` from the trigger the
+controller latched (`#5061`, `#5062`) instead of `G10 L20` at the stop
+position, in machine mm, without the `%` variable header or the probe delay.
+Touch detection also counts the toolsetter input (`Pn:T`); the widget talks to
+CNCjs over its socket.io; settings live in the browser's local storage. The
+Tool change mode is not from gSender.
 
 ## CNCjs (tests only)
 

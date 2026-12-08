@@ -7,9 +7,9 @@ a 3D probe and a fixed toolsetter:
   tool changes, including a program paused at `M6`. See
   [Tool change](#tool-change-setter-reference).
 - **Zero**: sets work X and Y with the 3D probe on a stock corner or edge (XY,
-  X or Y). These routines are a port of the 3D probe routines in
-  [gSender](https://github.com/Sienci-Labs/gsender)'s Probe tool by Sienci Labs,
-  with the same G-code.
+  X or Y), from the trigger the controller latched. The moves are those of the
+  3D probe routines in [gSender](https://github.com/Sienci-Labs/gsender)'s Probe
+  tool by Sienci Labs.
 
 A touch indicator at the top says which input reads touched: **Probe** (the 3D
 probe, `Pn:P`) or **Toolsetter** (`Pn:T`). Settings are kept in the browser, and
@@ -152,22 +152,32 @@ top right or bottom right; for X or Y the corner says which edge and from which
 side). The picture shows where to put the probe. **Probe** opens a checklist;
 with **Connection test** on (the default), push the probe needle until the
 indicator turns green before **Start probe** is enabled. Probe touches set work
-X and/or Y with `G10 L20`, compensated by the tip radius.
+X and/or Y from the trigger, compensated by the tip radius.
 
-Settings (in the machine's units): **Tip diameter** (3 mm), **XY retract**
-(10 mm, how far it moves clear of the edge), **Fast find** and **Slow find**
-(150 and 75 mm/min) and **Retraction** (2 mm). The routines run in the machine's
-units (G20 or G21).
+The moves are gSender's (move beside the stock, fast search, back off, slow
+touch, and around the corner between X and Y), but the zero is not taken where
+the probe stopped: the controller stops a little past the trigger (0.106 mm
+after an F100 search on this machine). Each routine sets G54 from the trigger
+the controller latched, in machine coordinates: probing toward +X
+`G10 L2 P1 X[#5061 + R]`, toward -X `X[#5061 - R]`, and the same for Y with
+`#5062`, where R is half the effective tip diameter. Z, G59.3 and the tool
+length offset are left alone. A routine starts with `G21 G94 G49` and ends in
+`G90 G0`, whatever units the machine was in.
 
-The 3 mm default is the WP-500's stock stylus, M4 × 30 with a φ3 ruby ball.
-What counts is the effective diameter: the stylus bends a little before the
-probe triggers, so the ball acts a bit smaller than it is. To calibrate it,
-probe both sides of a part of known width W (a gauge block or a measured
-parallel) with **X**: once from the left edge (a left corner), once from the
-right edge (a right corner), noting G54 X (work X0 in machine coordinates, from
-`$#`) after each. With the tip diameter d that was set,
-`d_eff = d + |X_right − X_left| − W`. Enter it as **Tip diameter** and probe
-again: the two zeros should now be W apart.
+Settings, in mm: **Effective tip diameter** (2.903), **XY retract** (10, how far
+it moves clear of the edge), **Fast find** and **Slow find** (150 and 75
+mm/min) and **Retraction** (2).
+
+The effective tip diameter is what the ball acts as when the probe triggers: a
+little under its real size, because the stylus bends first. The 2.903 default
+is this machine's WP-500 with its stock M4 × 30 stylus and φ3 ruby ball (it
+mics 3.007). To calibrate it, probe both outer faces of a part of known width W
+(a gauge block or a measured parallel) with **X**, from a left corner and from a
+right corner, and read the trigger X of each slow touch (the `[PRB:…]` line in
+the console, or `(print,X=#5061)`). The effective diameter is the span between
+the two triggers minus W: on a 24.130 mm gauge block the triggers averaged
+−268.973 and −241.940, so 27.033 − 24.130 = 2.903. To check, zero X on the
+left face and touch the right face: work X should read W within 0.01 mm.
 
 Z is not zeroed here: use Tool change's **Z zero + setter reference**, which sets
 work Z0 with the 3D probe and stores the setter reference in one go.
@@ -216,6 +226,6 @@ it from CNCjs.
 
 ## License
 
-GNU General Public License v3.0; see [LICENSE](LICENSE). The 3D probe routines,
-settings and images come from gSender, Copyright (C) Sienci Labs Inc., under the
+GNU General Public License v3.0; see [LICENSE](LICENSE). The 3D probe routines'
+moves, settings and images come from gSender, Copyright (C) Sienci Labs Inc., under the
 same license; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,20 +1,15 @@
-// cncjs-probe: the page. The setter-reference Tool change workflow and gSender's
-// Probe widget (features/Probe/*.tsx) for the 3D probe's XY, X and Y routines,
+// cncjs-probe: the page. The setter-reference Tool change workflow and the 3D
+// probe's XY, X and Y zeroing, after gSender's Probe widget (features/Probe/*.tsx),
 // in a CNCjs Custom Widget iframe.
 // Copyright (C) 2025 Sienci Labs Inc. (gSender) and Pedro Paulo Vezza Campos.
 // GNU General Public License v3.0; see LICENSE.
-import { GRBL } from './lib/constants.js';
 import { canClick } from './lib/probe-options.js';
 import {
-    fromDisplay,
     loadSettings,
     saveSettings,
     selectedCommand,
-    toDisplay,
-    unitsOf,
     zeroRoutine,
 } from './lib/model.js';
-import { setControllerSettings, setMachinePosition } from './lib/machine-store.js';
 import { TOUCH_BOTH, TOUCH_LABELS, TOUCH_NONE, TOUCH_PROBE, TOUCH_TOOLSETTER, connectivityAfter, touchFromPinState, touchFromStatusLine } from './lib/touch.js';
 import { embeddingOf, joinPort } from './lib/cncjs.js';
 import {
@@ -76,7 +71,6 @@ const NO_MACHINE = {
     feederQueue: 0, // lines still queued at the last feeder:status
     sender: null, // CNCjs's sender:status: a program's progress and hold reason
     modalUnits: undefined,
-    distance: undefined,
     // null until CNCjs reports the controller's settings ($13 says what units $# is in)
     settings: null,
     touch: TOUCH_NONE,
@@ -121,12 +115,6 @@ const ui = {
 
 const DIRECTION_LABELS = ['Bottom Left', 'Top Left', 'Top Right', 'Bottom Right'];
 
-// Without a machine the preview assumes Grbl in G21, absolute distance.
-const routineMachine = () => {
-    if (machine.link === 'joined') return machine;
-    return { ...machine, type: GRBL, modalUnits: 'G21', distance: 'G90' };
-};
-const units = () => unitsOf(routineMachine());
 const reported = () => machine.settings?.settings ?? {};
 // Machine Z runs from -zTravel (bottom) up to 0, for Tool change's Z checks.
 const zTravel = () => {
@@ -162,14 +150,14 @@ const probeSetting = (key) => ({
     get: (s) => s.probe[key],
     set: (s, v) => ({ ...s, probe: { ...s.probe, [key]: v } }),
 });
-// kind: 'len' (mm, shown in machine units) | 'feed' (mm/min, shown in machine
-// units) | FIXED_UNITS. mode: the mode whose Settings show it.
+// kind: FIXED_UNITS; every setting is in mm or mm/min, as the blocks run in G21.
+// mode: the mode whose Settings show it.
 const FIELDS = [
-    { id: 'tipDiameter3D', label: 'Tip diameter', kind: 'len', mode: 'zero', ...probeSetting('tipDiameter3D'), title: 'Effective diameter of the probe tip where it touches off the material: the WP-500\'s ruby ball is 3 mm; calibrate it on a part of known width. (Default 3)' },
-    { id: 'xyRetract3D', label: 'XY retract', kind: 'len', mode: 'zero', ...probeSetting('xyRetract3D'), title: 'How much extra to move off the surface when probing. (Default 10)' },
-    { id: 'probeFastFeedrate', label: 'Fast find', kind: 'feed', mode: 'zero', ...probeSetting('probeFastFeedrate'), title: 'Probe speed before the first touch-off. (Default 150)' },
-    { id: 'probeFeedrate', label: 'Slow find', kind: 'feed', mode: 'zero', ...probeSetting('probeFeedrate'), title: 'Speed for the more accurate second touch-off. (Default 75)' },
-    { id: 'retractionDistance', label: 'Retraction', kind: 'len', mode: 'zero', ...probeSetting('retractionDistance'), title: 'How far the probe moves away after a successful touch. (Default 2)' },
+    { id: 'effectiveTipDiameter', label: 'Effective tip diameter', kind: 'mm', mode: 'zero', ...probeSetting('effectiveTipDiameter'), title: 'The diameter the ball acts as when the probe triggers, a little under its real size because the stylus bends first. To calibrate, probe both outer faces of a part of known width W with X and read the slow touch\'s trigger X (PRB) for each: the effective diameter is the span between the two triggers minus W. (Default 2.903)' },
+    { id: 'xyRetract3D', label: 'XY retract', kind: 'mm', mode: 'zero', ...probeSetting('xyRetract3D'), title: 'How much extra to move off the surface when probing. (Default 10)' },
+    { id: 'probeFastFeedrate', label: 'Fast find', kind: 'mmFeed', mode: 'zero', ...probeSetting('probeFastFeedrate'), title: 'Probe speed before the first touch-off. (Default 150)' },
+    { id: 'probeFeedrate', label: 'Slow find', kind: 'mmFeed', mode: 'zero', ...probeSetting('probeFeedrate'), title: 'Speed for the more accurate second touch-off. (Default 75)' },
+    { id: 'retractionDistance', label: 'Retraction', kind: 'mm', mode: 'zero', ...probeSetting('retractionDistance'), title: 'How far the probe moves away after a successful touch. (Default 2)' },
     { id: 'zMaxTravel', label: 'Z max travel ($132)', kind: 'mm', mode: 'toolChange', optional: true, get: (s) => s.zMaxTravel, set: (s, v) => ({ ...s, zMaxTravel: v }), hidden: () => reported().$132 !== undefined, title: 'Your controller does not report $132 (FluidNC 3.x does not). Z travel from home to the bottom, for checking the travel and swap Z.' },
     ...[
         ['setterX', 'machine', 'Machine X of the setter button. (Default -531.006)'],
@@ -199,18 +187,11 @@ const FIELDS = [
 ];
 const fieldShown = (field) => field.mode === settings.mode && !field.hidden?.();
 
-// kinds always in mm whatever the machine's units: 'machine' is a machine coordinate
+// 'machine' is a machine coordinate
 const FIXED_UNITS = { mm: 'mm', machine: 'mm, machine', mmFeed: 'mm/min' };
-const unitLabel = (kind) => {
-    if (FIXED_UNITS[kind]) return FIXED_UNITS[kind];
-    if (kind === 'feed') return `${units()}/min`;
-    return units();
-};
 const shownValue = (field) => {
     const value = field.get(settings);
-    if (value === null || value === undefined) return '';
-    if (FIXED_UNITS[field.kind]) return String(value);
-    return String(toDisplay(value, units()));
+    return value === null || value === undefined ? '' : String(value);
 };
 const parsedValue = (field, text) => {
     const trimmed = text.trim();
@@ -221,14 +202,13 @@ const parsedValue = (field, text) => {
     const range = field.range ?? 'positive';
     if (n < 0 && range !== 'any') return { error: 'Must not be negative.' };
     if (n === 0 && range === 'positive') return { error: 'Must be more than 0.' };
-    const mm = FIXED_UNITS[field.kind] ? n : fromDisplay(n, units());
-    return { value: mm };
+    return { value: n };
 };
 
 let fieldsKey = '';
 function renderFields() {
     const visible = FIELDS.filter(fieldShown);
-    const key = `${visible.map((f) => f.id).join(',')}|${units()}`;
+    const key = visible.map((f) => f.id).join(',');
     const box = $('fields');
     if (key !== fieldsKey) {
         fieldsKey = key;
@@ -240,7 +220,7 @@ function renderFields() {
             label.append(`${field.label} `);
             const unit = document.createElement('span');
             unit.className = 'unit';
-            unit.textContent = `(${unitLabel(field.kind)})`;
+            unit.textContent = `(${FIXED_UNITS[field.kind]})`;
             label.append(unit);
             const input = document.createElement('input');
             input.id = `f-${field.id}`;
@@ -528,13 +508,11 @@ function renderZero() {
     setProp($('probe-image'), 'src', image);
     setProp($('connectivity-test'), 'checked', Boolean(settings.probe.connectivityTest));
 
-    const zero = zeroRoutine(settings, routineMachine());
-    setProp($('probe-open'), 'disabled', !clickable() || Boolean(zero.reason));
+    setProp($('probe-open'), 'disabled', !clickable());
     renderRunPanel(command);
 
-    const assumed = machine.link === 'joined' ? '' : ' Without a machine this assumes Grbl in G21, G90.';
-    setText($('code-note'), zero.reason ?? `Sent to CNCjs when you start the probe.${assumed}`);
-    setText($('gcode'), zero.lines ? zero.lines.join('\n') : '');
+    setText($('code-note'), 'Sent to CNCjs when you start the probe, in machine mm. The controller evaluates the [#…] parameters: work X/Y go into G54 from the latched trigger; CNCjs passes them through.');
+    setText($('gcode'), zeroRoutine(settings).join('\n'));
 }
 
 function renderTouch(lamp, text) {
@@ -613,11 +591,11 @@ $('probe-cancel').addEventListener('click', () => {
     render();
 });
 $('probe-start').addEventListener('click', () => {
-    const routine = zeroRoutine(settings, routineMachine());
-    if (routine.reason || ui.connectivity !== 'confirmed' || !clickable()) return;
+    if (ui.connectivity !== 'confirmed' || !clickable()) return;
+    const lines = zeroRoutine(settings);
     ui.run = 'closed';
-    const sent = send(routine.lines);
-    // the routine moves the head and sets work X/Y with G10 L20
+    const sent = send(lines);
+    // the routine moves the head and sets work X/Y with G10 L2
     if (sent) zeroRoutineSent();
     say(sent ? 'Initiated probing cycle' : 'Not sent: CNCjs is not connected.', 'info');
     render();
@@ -901,10 +879,7 @@ function onCncjs(name, ...args) {
         ui.setterCheck = 'unverified';
         ui.restingReports = NO_REST;
     }
-    if (name === 'controller:settings') {
-        machine = { ...machine, settings: args[1] ?? { settings: {} } };
-        setControllerSettings(machine.settings);
-    }
+    if (name === 'controller:settings') machine = { ...machine, settings: args[1] ?? { settings: {} } };
     if (name === 'controller:state') {
         const [type, state] = args;
         machine = {
@@ -912,11 +887,8 @@ function onCncjs(name, ...args) {
             type,
             activeState: state?.status?.activeState ?? null,
             modalUnits: state?.parserstate?.modal?.units,
-            distance: state?.parserstate?.modal?.distance,
             touch: touchFromPinState(state?.status?.pinState),
         };
-        // the soft limits of the Zero routines read the machine position
-        setMachinePosition(state?.status?.mpos);
         if (ui.run === 'open') ui.connectivity = connectivityAfter({ connectivityTest: settings.probe.connectivityTest, confirmed: ui.connectivity, touch: machine.touch });
         followToolChangeTouch(machine.touch);
     }
@@ -985,8 +957,6 @@ function usePort(port) {
     ui.setterCheck = 'unverified';
     ui.restingReports = NO_REST;
     machine = { ...NO_MACHINE, port, link: port ? 'connecting' : 'no-port' };
-    setControllerSettings(null);
-    setMachinePosition({});
     if (port) link = joinPort({ token: cncjsToken, port, onEvent: onCncjs });
     render();
 }

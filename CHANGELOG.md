@@ -48,10 +48,17 @@
   touched for more than one status report: the toolsetter (setter unplugged or
   its wire broken), the 3D probe (stylus deflected or resting on something), or
   both. Every probe move would refuse to start with ALARM 4.
-- **Tip diameter** defaults to 3 mm, the WP-500's stock φ3 ruby ball (gSender:
-  2 mm). Settings saved before keep the tip diameter they hold; enter 3 in
-  Settings to use it. The README explains how to calibrate the effective
-  diameter on a part of known width.
+- **Zero sets work X/Y from the latched trigger.** The XY, X and Y routines
+  keep gSender's moves but set G54 with `G10 L2 P1 X[#5061 ± R]` (Y with
+  `#5062`) instead of gSender's `G10 L20` at the stop position, which the
+  controller reaches past the trigger (0.106 mm after an F100 search on the
+  user's machine), so every XY zero carried the overtravel. R is half the new
+  **Effective tip diameter** setting, default 2.903 mm (the WP-500's φ3 ball,
+  measured on a 24.130 mm gauge block); the README explains how to calibrate it
+  from the trigger span on a part of known width. The routines run in machine
+  mm whatever the machine's units (`G21 G94 G49` … `G90 G0`), with no `%`
+  variables and no probe dwell, and never touch Z, G59.3 or the TLO. The Zero
+  settings are in mm. A stored tip diameter is dropped.
 - The widget only writes to its page what changed: CNCjs re-measures a Custom
   Widget's frame on every change inside it, and status reports re-render the
   widget several times a second. Zero's G-code is only worked out in Zero.
@@ -60,12 +67,10 @@
   settings (thicknesses, the tool diameter list with Auto and Tip, the plate
   selector); the 3D probe's Z and XYZ routines (Tool change's Z zero + setter
   reference sets work Z0); the Tool length mode (gSender's tool length wizard
-  and `global.toolchange.*`); the
-  Preview units toggle (the preview without a machine assumes G21); and the
-  Probe Movement Speed, Z probe distance, final Z retract and Z offset settings,
-  which XY, X and Y do not use. Stored settings for them are dropped. **Zero**
-  keeps the 3D probe's XY, X and Y with the corner selector, and the G-code
-  matches gSender's as before.
+  and `global.toolchange.*`); the Preview units toggle; and the Probe Movement
+  Speed, Z probe distance, final Z retract and Z offset settings, which XY, X
+  and Y do not use. Stored settings for them are dropped. **Zero** keeps the 3D
+  probe's XY, X and Y with the corner selector.
 - Settings show only the active mode's fields, and the G-code preview sits in a
   **Show G-code** section, collapsed by default.
 - Settings for the setter position, travel and swap Z, search distances and

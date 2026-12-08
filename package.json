@@ -1,7 +1,7 @@
 {
   "name": "cncjs-probe",
   "version": "0.2.0",
-  "description": "CNCjs custom widget for a FluidNC router with a 3D probe and a fixed toolsetter: setter-reference tool changes and 3D probe XY zeroing ported from gSender's Probe tool.",
+  "description": "CNCjs custom widget for a FluidNC router with a 3D probe and a fixed toolsetter: setter-reference tool changes and 3D probe XY zeroing from the latched trigger, after gSender's Probe tool.",
   "keywords": [
     "cncjs",
     "cnc",
@@ -40,12 +40,8 @@
   "type": "module",
   "devDependencies": {
     "bootstrap": "3.3.7",
-    "ensure-type": "1.5.1",
-    "esbuild": "0.28.2",
     "escodegen": "1.11.1",
     "esprima": "4.0.1",
-    "gcode-parser": "2.2.0",
-    "lodash": "4.17.21",
     "playwright": "1.64.1"
   }
 }

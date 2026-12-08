@@ -180,9 +180,9 @@ test('standalone, the page opens on Tool change with the G-code collapsed, and Z
         assert.equal(await page.getByTestId('touch-status').getAttribute('data-touch'), 'none');
         assert.equal(await page.getByLabel('Connection test').isChecked(), true);
         const code = await page.locator('#gcode').textContent();
-        assert.match(code, /^; Initial Probe setup/);
-        assert.match(code, /\nG10 L20 P0 X0Y0\n/);
-        assert.match(code, /\nG90$/);
+        assert.match(code, /^G21 G94 G49\n/);
+        assert.match(code, /\nG10 L2 P1 X\[#5061 \+ 1\.4515\]\n/);
+        assert.match(code, /\nG90 G0$/);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -197,7 +197,7 @@ test('Zero offers the 3D probe\'s XY, X and Y with their pictures, and each mode
         const fields = () => page.locator('#fields label').allInnerTexts();
         const image = () => page.locator('#probe-image').getAttribute('src');
         assert.deepEqual(await page.locator('#commands button').allInnerTexts(), ['XY', 'X', 'Y']);
-        assert.deepEqual(await fields(), ['Tip diameter (mm)', 'XY retract (mm)', 'Fast find (mm/min)', 'Slow find (mm/min)', 'Retraction (mm)']);
+        assert.deepEqual(await fields(), ['Effective tip diameter (mm)', 'XY retract (mm)', 'Fast find (mm/min)', 'Slow find (mm/min)', 'Retraction (mm)']);
         assert.match(await image(), /\/assets\/3D-XY\.gif$/);
         await page.getByRole('button', { name: 'X', exact: true }).click();
         assert.match(await image(), /\/assets\/3D-X\.gif$/);
@@ -209,7 +209,7 @@ test('Zero offers the 3D probe\'s XY, X and Y with their pictures, and each mode
         await page.getByRole('button', { name: 'Tool change', exact: true }).click();
         assert.equal(await page.getByRole('group', { name: 'Probing routine' }).isVisible(), false);
         assert.equal((await fields())[0], 'Z max travel ($132) (mm)');
-        assert.ok(!(await fields()).includes('Tip diameter (mm)'));
+        assert.ok(!(await fields()).includes('Effective tip diameter (mm)'));
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -221,21 +221,20 @@ test('the preview follows routine, corner and settings, and they persist', async
     try {
         const code = () => page.locator('#gcode').textContent();
         await page.getByRole('button', { name: 'Zero', exact: true }).click();
-        assert.match(await code(), /G10 L20 P0 X0Y0/);
-        assert.match(await code(), /%X_RETRACT_DIRECTION=-1/);
+        assert.match(await code(), /G10 L2 P1 X\[#5061 \+ 1\.4515\]/);
+        assert.match(await code(), /G91 G38\.2 X30 F150/);
         await page.getByRole('button', { name: 'TR', exact: true }).click();
-        assert.match(await code(), /%X_RETRACT_DIRECTION=1/);
+        assert.match(await code(), /G91 G38\.2 X-30 F150/);
         await page.getByText('Settings', { exact: true }).click();
-        assert.match(await code(), /%X_THICKNESS=1\.5\n/);
-        await page.getByLabel('Tip diameter').fill('4');
-        assert.match(await code(), /%X_THICKNESS=2\n/);
+        assert.match(await code(), /\nG10 L2 P1 X\[#5061 - 1\.4515\]\n/);
+        await page.getByLabel('Effective tip diameter').fill('4');
+        assert.match(await code(), /\nG10 L2 P1 X\[#5061 - 2\]\n/);
         await page.getByRole('button', { name: 'X', exact: true }).click();
-        assert.match(await code(), /\nG10 L20 P0 X0\n/);
-        assert.doesNotMatch(await code(), /G38\.2 Y/);
+        assert.doesNotMatch(await code(), /Y/);
         // settings persist across a reload
         await page.reload();
         await page.locator('#gcode').filter({ hasText: 'G38.2' }).waitFor({ state: 'attached' });
-        assert.match(await code(), /%X_THICKNESS=2\n/);
+        assert.match(await code(), /\nG10 L2 P1 X\[#5061 - 2\]\n/);
         assert.equal(await page.getByRole('button', { name: 'Zero', exact: true }).getAttribute('aria-pressed'), 'true');
         assert.equal(await page.getByRole('button', { name: 'X', exact: true }).getAttribute('aria-pressed'), 'true');
         assert.deepEqual(errors, []);
@@ -302,14 +301,14 @@ test('embedded in CNCjs, the probe input shows as Probe and Run waits for an idl
     }
 });
 
-test('embedded in CNCjs, routines follow the machine\'s G20', async () => {
+test('embedded in CNCjs, a machine in G20 gets the same routine, in mm', async () => {
     const { ctx, w, fire, errors } = await embedded({ saved: ZERO });
     try {
+        const mm = await w.locator('#gcode').textContent();
         await fire('controller:state', 'Grbl', grblState({ units: 'G20' }));
-        const code = await w.locator('#gcode').textContent();
-        assert.match(code, /^G21\n/);
-        assert.match(code, /G91 G20/);
-        assert.match(code, /\nG90\nG20$/);
+        assert.equal(await w.locator('#gcode').textContent(), mm);
+        assert.match(mm, /^G21 G94 G49\n/);
+        assert.doesNotMatch(mm, /G20/);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -358,7 +357,7 @@ test('with site storage blocked the widget still works for the page', async () =
         await page.goto('http://widget.test/probe/');
         await page.locator('#gcode').filter({ hasText: 'G38.2' }).waitFor({ state: 'attached' });
         await page.getByRole('button', { name: 'Zero', exact: true }).click();
-        assert.match(await page.locator('#gcode').textContent(), /G10 L20 P0 X0Y0/);
+        assert.match(await page.locator('#gcode').textContent(), /G10 L2 P1 X\[#5061 \+ 1\.4515\]/);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -370,12 +369,12 @@ test('an invalid entry\'s tooltip goes once the field shows a valid value again'
     try {
         await page.getByRole('button', { name: 'Zero', exact: true }).click();
         await page.getByText('Settings', { exact: true }).click();
-        const field = page.getByLabel('Tip diameter');
+        const field = page.getByLabel('Effective tip diameter');
         const help = await field.getAttribute('title');
         await field.fill('-3');
         assert.equal(await field.getAttribute('aria-invalid'), 'true');
         await field.blur();
-        assert.equal(await field.inputValue(), '3');
+        assert.equal(await field.inputValue(), '2.903');
         assert.equal(await field.getAttribute('title'), help);
         assert.deepEqual(errors, []);
     } finally {
