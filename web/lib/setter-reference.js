@@ -40,30 +40,45 @@ export const DEFAULT_Z_TRAVEL = 356;
 // One number per G-code word: at most 3 decimals, no exponent, no "-0".
 const n = (value) => String(Number(value.toFixed(3)));
 const MAX_VALUE = 100000;
+// Measure's interlock moves this far up from the travel Z (G91 G38.2 Z0.1).
+export const INTERLOCK_RISE = 0.1;
 
 // -> { [key]: message } for every setting that is wrong; {} when all are usable.
-// zTravel: machine Z runs from -zTravel (bottom) up to 0 (the Z switch).
+// zTravel: machine Z runs from -zTravel (bottom) up to 0 (the Z switch). Values
+// are checked as sent, rounded to 3 decimals.
 export const toolChangeProblems = (tc, zTravel = DEFAULT_Z_TRAVEL) => {
     const problems = {};
+    const v = {};
     for (const key of Object.keys(DEFAULT_TOOL_CHANGE)) {
         if (!Number.isFinite(tc[key])) problems[key] = 'Enter a number.';
         // no machine is this large; also keeps toFixed() from writing an exponent
         else if (Math.abs(tc[key]) >= MAX_VALUE) problems[key] = `Must be less than ${MAX_VALUE}.`;
+        else v[key] = Number(tc[key].toFixed(3));
     }
+    const top = -INTERLOCK_RISE;
+    if (!problems.travelZ && v.travelZ > top) problems.travelZ = `Must be at or below machine Z ${top}: Measure's interlock moves ${INTERLOCK_RISE} mm up from it.`;
     for (const key of ['travelZ', 'swapZ']) {
         if (problems[key]) continue;
-        if (tc[key] > 0) problems[key] = 'Must be at or below machine Z 0.';
-        else if (tc[key] < -zTravel) problems[key] = `Must be at or above the bottom of Z travel (${-zTravel}).`;
+        if (v[key] > 0) problems[key] = 'Must be at or below machine Z 0.';
+        else if (v[key] < -zTravel) problems[key] = `Must be at or above the bottom of Z travel (${-zTravel}).`;
     }
-    if (!problems.travelZ && !problems.swapZ && tc.swapZ > tc.travelZ) problems.swapZ = 'Must be at or below the travel Z.';
+    if (!problems.travelZ && !problems.swapZ && v.swapZ > v.travelZ) problems.swapZ = 'Must be at or below the travel Z.';
     for (const key of ['setterSearch', 'setterFeed', 'stockSearch', 'stockFeed', 'slowFeed', 'backOff', 'tapGate', 'tapGateFeed']) {
-        // as sent: rounded to 3 decimals
-        if (!problems[key] && Number(tc[key].toFixed(3)) <= 0) problems[key] = 'Must be more than 0.';
+        if (!problems[key] && v[key] <= 0) problems[key] = 'Must be more than 0.';
     }
-    if (!problems.backOff && tc.backOff >= SLOW_TOUCH) problems.backOff = `Must be less than the ${SLOW_TOUCH} mm slow touch, or the slow touch cannot reach.`;
-    if (!problems.tapGate && PRESS_TEST_Z + tc.tapGate >= 0) problems.tapGate = `Must be less than ${-PRESS_TEST_Z} mm: the press test creeps up from machine Z ${PRESS_TEST_Z}.`;
+    if (!problems.setterSearch && !problems.swapZ && v.swapZ - v.setterSearch < -zTravel) {
+        problems.setterSearch = `Must end inside Z travel: from the swap Z (${v.swapZ}) at most ${Number((v.swapZ + zTravel).toFixed(3))} mm.`;
+    }
+    if (!problems.backOff && v.backOff >= SLOW_TOUCH) problems.backOff = `Must be less than the ${SLOW_TOUCH} mm slow touch, or the slow touch cannot reach.`;
+    if (!problems.tapGate && PRESS_TEST_Z + v.tapGate >= 0) problems.tapGate = `Must be less than ${-PRESS_TEST_Z} mm: the press test creeps up from machine Z ${PRESS_TEST_Z}.`;
     return problems;
 };
+
+// The tap gate's longest wait in seconds: it creeps tapGate mm at tapGateFeed mm/min.
+export const tapGateSeconds = (tc) => Math.round((tc.tapGate / tc.tapGateFeed) * 60);
+
+// Index of a block's tap gate (a G38.2 creep up), or -1.
+export const tapGateLine = (lines) => lines.findIndex((line) => /^G91 G38\.2 Z\d/.test(line));
 
 // The blocks each action sends. -> { blocks: { [action]: lines } } or { reason }.
 export const toolChangeBlocks = (tc, zTravel = DEFAULT_Z_TRAVEL) => {
@@ -222,8 +237,9 @@ export const referenceState = (reference) => {
 // workflow and holds its sender with { data: 'M6', msg }. Its sender:status
 // reports that as { hold: true, holdReason: { data: 'M6', msg }, sent }.
 //
-// none -> paused (program held at an M6) -> parked (Go finished) ->
-// measured (Measure finished with the reference ok) -> resumed.
+// none -> paused (program held at an M6) -> parked (Go finished: the head is at
+// the swap Z) -> measured (Measure finished with the reference ok) -> resumed.
+// Sending Go or Measure, a failed Measure or an interruption goes back to paused.
 // Resume is only offered from measured.
 export const M6_NONE = 'none';
 export const M6_PAUSED = 'paused';
@@ -245,8 +261,8 @@ export const m6PauseOf = (workflowState, sender) => {
 
 // event: { type: 'observe', workflowState, pause } after workflow:state or sender:status;
 // { type: 'sent', action }; { type: 'done', action, reference }; { type: 'resume' };
-// { type: 'interrupted' } on the widget's Stop, an alarm or a controller reset;
-// { type: 'reset' } when the port closes.
+// { type: 'interrupted' } on Stop, an alarm, a failed line, a controller reset or
+// another routine moving the head; { type: 'reset' } when the port closes.
 export const m6After = (m6, event) => {
     if (event.type === 'reset') return initialM6();
     // the head may not be where Go left it, nor G54 what Measure set: start over
@@ -254,8 +270,9 @@ export const m6After = (m6, event) => {
     if (event.type === 'observe') {
         const { workflowState, pause } = event;
         if (pause) {
-            const newPause = !m6Active(m6) || m6.pause?.line !== pause.line;
-            return newPause ? { state: M6_PAUSED, pause } : { ...m6, pause };
+            const samePause = m6.pause?.line === pause.line && (m6Active(m6) || m6.state === M6_RESUMED);
+            // still held at the pause just resumed: CNCjs has not said running yet
+            return samePause ? { ...m6, pause } : { state: M6_PAUSED, pause };
         }
         // stopped, or the program ended
         if (workflowState === 'idle') return initialM6();
@@ -264,12 +281,12 @@ export const m6After = (m6, event) => {
         return m6;
     }
     if (!m6Active(m6)) return m6;
-    if (event.type === 'sent' && ['go', 'measure'].includes(event.action) && m6.state === M6_MEASURED) {
-        return { ...m6, state: M6_PARKED };
-    }
+    // the head leaves the swap position, and a new measurement is needed
+    if (event.type === 'sent' && ['go', 'measure'].includes(event.action)) return { ...m6, state: M6_PAUSED };
     if (event.type === 'done' && event.action === 'go') return { ...m6, state: M6_PARKED };
+    // Measure ends at the travel Z, measured or not
     if (event.type === 'done' && event.action === 'measure') {
-        return { ...m6, state: event.reference === REFERENCE_OK ? M6_MEASURED : M6_PARKED };
+        return { ...m6, state: event.reference === REFERENCE_OK ? M6_MEASURED : M6_PAUSED };
     }
     if (event.type === 'resume' && m6.state === M6_MEASURED) return { ...m6, state: M6_RESUMED };
     return m6;

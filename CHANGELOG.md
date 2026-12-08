@@ -13,23 +13,32 @@
   replaces, validated on the machine; the interlock, the latched trigger height
   (`#5063`) and the tap gates stay in the controller's G-code.
 - While a block runs the widget prompts for the stylus tap, the setter press and
-  the tool swap next to the live touch indicator, and says whether the setter or
-  the 3D probe fired in the press test. Alarms and error lines end the step with
+  the tool swap next to the live touch indicator, with the tap wait worked out
+  from the tap gate settings, and says whether the setter or the 3D probe fired
+  in the press test. If the toolsetter fires during Z zero's tap gate, the widget
+  stops the block before the stock search. An input already touched when a block
+  is sent does not count as the tap. Alarms and error lines end the step with
   what they most likely mean.
 - A Reference panel reads the `$#` reply: work Z0, setter reference R, TLO, and
   whether the reference is OK, stale, missing or not read yet. After Measure it
   shows the previous and new work Z0 and how much longer or shorter the tool is.
+  In Tool change mode the widget reads `$#` by itself when the machine is Idle
+  with no program running (or held at an M6), after joining a port and after a
+  Zero routine changed work offsets.
 - A program paused at `M6` (Tool Change Policy "Ignore M6 commands") gets a
   panel with Go to tool change, Measure tool and **Resume program**. Resume
   program sends `gcode:resume` and is only enabled after a measurement in that
-  pause with the reference OK. CNCjs's own toolbar Resume is not gated.
+  pause with the reference OK; sending Go or Measure, a failed line, Stop, an
+  alarm, a reset or a Zero or Tool length routine lock it again. CNCjs's own
+  toolbar Resume is not gated.
 - Settings for the setter position, travel and swap Z, search distances and
-  feeds, back-off and tap gate, in machine mm, checked together (swap Z at or
-  below travel Z, both inside Z travel).
+  feeds, back-off and tap gate, in machine mm, checked together as sent (swap Z
+  at or below travel Z, both inside Z travel, travel Z at or below -0.1 for the
+  interlock, the setter search ending inside Z travel).
 - A Tool change step counts as finished once the controller has acked its last
   line and a status report after that ack reads Idle, not when CNCjs's feeder
-  drains: rapids are acked while the machine still moves. Stop stays visible
-  until then.
+  drains: rapids are acked while the machine still moves. Stop stays visible,
+  and nothing else can start, until then.
 - Fix: after a routine whose last line was still running at a CNCjs status tick,
   the widget could keep thinking the feeder was busy (CNCjs does not report the
   drain), leaving Stop shown and Probe disabled. The ack of the last line now

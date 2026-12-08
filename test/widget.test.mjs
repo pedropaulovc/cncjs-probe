@@ -720,15 +720,23 @@ const cncjsFeeder = (page) => {
     const through = async (count) => {
         while (next < count) await step();
     };
-    return { take, step, through, total: () => block.lines.length };
+    return { take, step, through, total: () => block.lines.length, lines: () => block.lines };
 };
 
 const statusReports = async (page) => (await page.emitted()).filter((e) => e[0] === 'command' && e[2] === 'statusreport').length;
+const sentBlocks = async (page) => (await page.emitted()).filter((e) => e[0] === 'command' && e[2] === 'gcode').map((e) => e[3]);
+const IDLE_REPORT = '<Idle|MPos:-100.000,-50.000,-5.000|FS:0,0>';
 
-const toolChangeSetup = async () => {
+// Tool change mode on an idle machine: the widget reads $# by itself first;
+// `offsets` are the controller's reply.
+const toolChangeSetup = async ({ offsets = [] } = {}) => {
     const page = await embedded();
     await page.w.getByRole('button', { name: 'Tool change', exact: true }).click();
     const feeder = cncjsFeeder(page);
+    await feeder.take();
+    assert.deepEqual(feeder.lines(), ['$#']);
+    await feeder.step({ replies: offsets });
+    await page.fire('serialport:read', IDLE_REPORT);
     return {
         ...page,
         feeder,
@@ -736,7 +744,7 @@ const toolChangeSetup = async () => {
         reply: async (...lines) => {
             for (const line of lines) await page.fire('serialport:read', line);
         },
-        // clicks a button and lets CNCjs's feeder write and ack its block up to the last line
+        // clicks a button and takes the block it sent
         start: async (name) => {
             await page.w.getByRole('button', { name, exact: true }).click();
             await feeder.take();
@@ -871,6 +879,171 @@ test('embedded in CNCjs, a routine whose last feeder:status says pending lets th
         await fire('serialport:read', 'ok');
         assert.equal(await probe.isDisabled(), false);
         assert.equal(await w.getByRole('button', { name: 'Stop', exact: true }).isVisible(), false);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+const OFFSETS = ['[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]', '[TLO:0.000,0.000,0.000,0.000]'];
+
+test('embedded in CNCjs, Tool change reads $# by itself once, and again after a Zero routine', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, w, fire, errors, button } = page;
+    try {
+        assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'ok');
+        assert.equal(await w.locator('#tc-g54z').innerText(), '-180.594');
+        // FluidNC gives the TLO per axis, Z third
+        assert.equal(await w.locator('#tc-tlo').innerText(), '0.000');
+        // nothing else was sent; coming back to the mode does not read again
+        await w.getByRole('button', { name: 'Zero', exact: true }).click();
+        await w.getByRole('button', { name: 'Tool change', exact: true }).click();
+        assert.deepEqual(await sentBlocks(page), [['$#']]);
+
+        // a Zero routine sets work offsets: what was read no longer stands
+        await w.getByRole('button', { name: 'Zero', exact: true }).click();
+        await w.getByLabel('Connection test').uncheck();
+        await w.getByRole('button', { name: 'Probe', exact: true }).click();
+        await w.getByRole('button', { name: 'Start probe' }).click();
+        await fire('feeder:status', { hold: false, holdReason: null, queue: 0, pending: true, changed: true });
+        await w.getByRole('button', { name: 'Tool change', exact: true }).click();
+        assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'unknown');
+        // read once the routine is acked
+        assert.equal((await sentBlocks(page)).length, 2);
+        await fire('serialport:read', 'ok');
+        assert.deepEqual((await sentBlocks(page)).at(-1), ['$#']);
+        // while that block is followed nothing else can start
+        assert.equal(await button('Status').isDisabled(), true);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, a block can be sent only once, even before CNCjs reports its feeder busy', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, w, errors, button } = page;
+    try {
+        await button('Go to tool change').click();
+        for (const name of ['Go to tool change', 'Measure tool', 'Status', 'Setter check']) {
+            assert.equal(await button(name).isDisabled(), true, name);
+        }
+        await button('Go to tool change').click({ force: true });
+        assert.equal((await sentBlocks(page)).length, 2);
+        assert.equal(await w.getByRole('button', { name: 'Stop', exact: true }).isVisible(), true);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+// Gets a program held at M6 to a measured tool, Resume unlocked.
+const measuredAtM6 = async (page) => {
+    const { fire, feeder, start, reply, button } = page;
+    await fire('workflow:state', 'paused');
+    await fire('sender:status', { hold: true, holdReason: { data: 'M6', msg: 'M6 T2' }, sent: 120, total: 900, received: 120 });
+    await start('Measure tool');
+    await feeder.through(feeder.total() - 1);
+    await feeder.step({ replies: ['[G54:0.000,0.000,-165.500]', '[G59.3:-165.500,1.000,-30.644]'] });
+    await reply(IDLE_REPORT);
+    assert.equal(await button('Resume program').isDisabled(), false);
+};
+
+test('embedded in CNCjs, an error line, Stop or a reset during an M6 pause lock Resume again', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, w, errors, feeder, start, reply, button, message, prompt } = page;
+    try {
+        await measuredAtM6(page);
+        // a check that fails on a line
+        await start('Status');
+        await feeder.step({ replies: ['error:20 (Unsupported or invalid g-code command found in block)'], ack: false });
+        assert.match(await message(), /^The controller answered "error:20.*Status did not finish\..*run Status before/);
+        assert.equal(await button('Resume program').isDisabled(), true);
+
+        await measuredAtM6(page);
+        await start('Go to tool change');
+        await feeder.through(2);
+        await w.getByRole('button', { name: 'Stop', exact: true }).click();
+        const sent = (await page.emitted()).filter((e) => e[0] === 'command').map((e) => e[2]);
+        assert.deepEqual(sent.slice(-2), ['feeder:stop', 'feedhold']);
+        assert.match(await message(), /Go to tool change did not finish/);
+        assert.equal(await button('Resume program').isDisabled(), true);
+        assert.equal(await w.locator('#tc-prompt').isVisible(), false);
+
+        // Go finished, then a reset: the head may not be parked any more
+        await start('Go to tool change');
+        await feeder.through(feeder.total());
+        await reply(IDLE_REPORT);
+        assert.equal(await prompt(), 'Swap the tool, then Measure.');
+        await reply('Grbl 4.1 [FluidNC v4.1.1 (wifi) \'$\' for help]');
+        assert.equal(await w.locator('#tc-prompt').isVisible(), false);
+        await measuredAtM6(page);
+        await reply('ALARM:3 (Reset while in motion)');
+        assert.equal(await button('Resume program').isDisabled(), true);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, closing the port clears the M6 pause, the measurement and the feeder', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, w, fire, errors, feeder, start } = page;
+    try {
+        await measuredAtM6(page);
+        await start('Status');
+        await feeder.step();
+        await fire('feeder:status', { hold: false, holdReason: null, queue: 3, pending: true, changed: true });
+        await fire('serialport:close', { port: 'COM7' });
+        assert.equal(await w.locator('#tc-m6').isVisible(), false);
+        assert.equal(await w.locator('#tc-result').isVisible(), false);
+        assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'unknown');
+        assert.equal(await w.locator('#tc-note').innerText(), '');
+        assert.equal(await w.getByRole('button', { name: 'Stop', exact: true }).isVisible(), false);
+        assert.match(await w.locator('#message').innerText(), /^The port closed\. Status did not finish/);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, a program paused at M0 offers no tool change step', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, w, fire, errors, button } = page;
+    try {
+        await fire('workflow:state', 'paused');
+        await fire('sender:status', { hold: true, holdReason: { data: 'M0', msg: 'M0' }, sent: 40, total: 900, received: 40 });
+        assert.equal(await w.locator('#tc-m6').isVisible(), false);
+        assert.match(await w.locator('#tc-note').innerText(), /paused, but not at an M6/);
+        for (const name of ['Go to tool change', 'Measure tool', 'Status', 'Setter press test']) {
+            assert.equal(await button(name).isDisabled(), true, name);
+        }
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, Z zero stops if the toolsetter fires in its tap gate, and its wait follows the settings', async () => {
+    const page = await toolChangeSetup({ offsets: OFFSETS });
+    const { ctx, w, fire, errors, feeder, start, prompt, message } = page;
+    try {
+        await w.getByText('Settings', { exact: true }).click();
+        await w.getByLabel('Tap gate feed').fill('12');
+        // an input already touched when it is sent does not count as the tap
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T' }));
+        await start('Z zero + setter reference (3D probe only)');
+        assert.equal(await prompt(), 'Tap the stylus now. Z creeps up for about 25 s; no tap = ALARM 5.');
+        await feeder.through(2);
+        await feeder.step({ ack: false });
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T', activeState: 'Run' }));
+        assert.match(await prompt(), /^Tap the stylus now/);
+        await fire('controller:state', 'Grbl', grblState({ activeState: 'Run' }));
+        await fire('controller:state', 'Grbl', grblState({ pinState: 'T', activeState: 'Run' }));
+        const sent = (await page.emitted()).filter((e) => e[0] === 'command').map((e) => e[2]);
+        assert.deepEqual(sent.slice(-2), ['feeder:stop', 'feedhold']);
+        assert.match(await message(), /^The toolsetter fired during the tap gate, not the 3D probe.*stopped before the stock search/);
+        assert.equal(await w.locator('#tc-prompt').isVisible(), false);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();

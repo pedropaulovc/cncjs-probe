@@ -90,20 +90,32 @@ reports status about every 250 ms, so a page-side check could miss a quick tap.
 
 While a block runs the widget says what to do ("Tap the stylus now", "Press the
 setter plunger now", "Swap the tool, then Measure") next to the live touch
-indicator. The **Reference** panel reads the `$#` reply every block ends with
-(Status sends it too): work Z0 (G54 Z), R (G59.3 Z), the TLO and the state:
-**OK**, **Stale** (G59.3 X is not G54 Z, to 3 decimals: work Z0 was changed
-after the reference), **Missing** (G59.3 Y is not 1) or **Unknown** (not read
-yet). After Measure it shows the previous and new G54 Z and how much longer or
-shorter the new tool is.
+indicator; the tap wait it states follows the tap gate settings. If the
+toolsetter fires during Z zero's tap gate instead of the 3D probe, the widget
+stops the block (feed hold) before the stock search, since the probe is not
+proven. A step counts as done once the controller acked its last line and a
+status report after that reads Idle. Nothing else starts until then.
+
+The **Reference** panel reads the `$#` reply every block ends with (Status sends
+it too, and the widget reads `$#` by itself in Tool change mode once the machine
+is Idle with no program running or held at an M6, after joining a port and after
+a Zero routine): work Z0 (G54 Z), R (G59.3 Z), the TLO and the state: **OK**,
+**Stale** (G59.3 X is not G54 Z, to 3 decimals: work Z0 was changed after the
+reference), **Missing** (G59.3 Y is not 1) or **Unknown** (not read yet). After
+Measure it shows the previous and new G54 Z and how much longer or shorter the
+new tool is. The panel only knows what `$#` said: a Z0 set from the Axes widget,
+the console or the pendant shows up at the next read, and Measure's interlock
+catches it in any case.
 
 **Settings**, in machine mm and mm/min: setter X/Y (-531.006, -150.781), travel
 Z (-5), swap Z (-85), setter search 265 mm at F800, stock search 20 mm at F150,
-slow touch F30 after a 2 mm back-off, tap gate 5 mm at F10. Travel and swap Z
-must lie in machine Z travel (0 down to `-$132`, or -356 when unreported and Z
-max travel is empty) with swap Z at or below travel Z; distances and feeds must
-be more than 0, the back-off less than the 5 mm slow touch, and the tap gate
-less than 12 mm (the press test creeps up from -12).
+slow touch F30 after a 2 mm back-off, tap gate 5 mm at F10. Values are checked
+as sent, rounded to 3 decimals. Travel and swap Z must lie in machine Z travel
+(0 down to `-$132`, or -356 when unreported and Z max travel is empty), travel Z
+at or below -0.1 (Measure's interlock moves 0.1 mm up from it), swap Z at or
+below travel Z, and the setter search must end inside Z travel; distances and
+feeds must be more than 0, the back-off less than the 5 mm slow touch, and the
+tap gate less than 12 mm (the press test creeps up from -12).
 
 ### M6 in a program
 
@@ -112,9 +124,10 @@ then comments the `M6` out and pauses the program. In Tool change mode the
 widget shows "Program paused at M6 (…)" with **Go to tool change**, **Measure
 tool** and **Resume program**. Resume program sends CNCjs's `gcode:resume`, the
 same command as the toolbar's Resume, and is only enabled once a Measure finished
-during this pause with the reference reading OK. Go, a new Measure, Stop, an
-alarm or a controller reset lock it again; a new `M6` or stopping the program
-starts over. Z zero and Setter reference are off while a program is paused.
+during this pause with the reference reading OK. Sending Go or Measure, a failed
+line, Stop, an alarm, a controller reset or a Zero or Tool length routine lock it
+again; a new `M6`, stopping the program or closing the port starts over. Z zero
+and Setter reference are off while a program is paused.
 
 CNCjs's own toolbar Resume stays available and is **not** gated by the widget:
 it resumes whether or not the new tool was measured.

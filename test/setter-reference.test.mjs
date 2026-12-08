@@ -21,6 +21,8 @@ import {
     referenceState,
     blockAfter,
     sentBlock,
+    tapGateLine,
+    tapGateSeconds,
     toolChangeBlocks,
     toolChangeProblems,
 } from '../web/lib/setter-reference.js';
@@ -120,8 +122,13 @@ test('settings validation', () => {
     const problems = (change, zTravel) => toolChangeProblems({ ...DEFAULT_TOOL_CHANGE, ...change }, zTravel);
     assert.deepEqual(problems({}), {});
     assert.deepEqual(Object.keys(problems({ travelZ: 0.5 })), ['travelZ']);
-    assert.deepEqual(problems({ travelZ: 0, swapZ: -356 }), {});
+    // Measure's interlock moves 0.1 up from the travel Z, which must stay below Z 0
+    assert.deepEqual(Object.keys(problems({ travelZ: -0.05 })), ['travelZ']);
+    assert.deepEqual(problems({ travelZ: -0.1, swapZ: -91 }), {});
     assert.deepEqual(Object.keys(problems({ swapZ: -356.1 })), ['swapZ']);
+    // the setter search must end inside Z travel: -85 - 271 = -356
+    assert.deepEqual(problems({ setterSearch: 271 }), {});
+    assert.deepEqual(Object.keys(problems({ setterSearch: 271.001 })), ['setterSearch']);
     // the Z range follows the controller's $132
     assert.deepEqual(Object.keys(problems({ swapZ: -85 }, 80)), ['swapZ']);
     assert.match(problems({ swapZ: -4 }).swapZ, /at or below the travel Z/);
@@ -133,10 +140,13 @@ test('settings validation', () => {
         assert.deepEqual(Object.keys(problems({ [key]: 0.0004 })), [key], `${key} 0.0004`);
     }
     assert.deepEqual(Object.keys(problems({ setterX: Number.NaN, setterY: 1e6 })), ['setterX', 'setterY']);
-    // the slow touch searches 5 mm below the back-off point
+    // the slow touch searches 5 mm below the back-off point; checked as sent, 3 decimals
     assert.deepEqual(Object.keys(problems({ backOff: 5 })), ['backOff']);
+    assert.deepEqual(Object.keys(problems({ backOff: 4.9999 })), ['backOff']);
+    assert.deepEqual(problems({ backOff: 4.999 }), {});
     // the press test creeps up from machine Z -12
     assert.deepEqual(Object.keys(problems({ tapGate: 12 })), ['tapGate']);
+    assert.deepEqual(Object.keys(problems({ tapGate: 11.9996 })), ['tapGate']);
     // machine coordinates may sit anywhere
     assert.deepEqual(problems({ setterX: 10, setterY: -1000 }), {});
     const { blocks, reason } = toolChangeBlocks({ ...DEFAULT_TOOL_CHANGE, swapZ: -2 });
@@ -156,10 +166,12 @@ test('M6: Resume only after a Measure that finished with the reference OK', () =
     m6 = run([{ type: 'done', action: 'go' }], m6);
     assert.equal(m6.state, M6_PARKED);
     assert.equal(canResume(m6, 'ok'), false);
-    // the interlock stopped it, or no $# reply was read
+    // the interlock stopped it, or no $# reply was read: Measure ends at the travel Z
     for (const reference of ['stale', 'missing', 'unknown']) {
-        assert.equal(run([{ type: 'done', action: 'measure', reference }], m6).state, M6_PARKED, reference);
+        assert.equal(run([{ type: 'done', action: 'measure', reference }], m6).state, M6_PAUSED, reference);
     }
+    // sending Go or Measure leaves the swap position before they finish
+    for (const action of ['go', 'measure']) assert.equal(run([{ type: 'sent', action }], m6).state, M6_PAUSED, action);
     m6 = run([{ type: 'done', action: 'measure', reference: 'ok' }], m6);
     assert.equal(m6.state, M6_MEASURED);
     assert.equal(canResume(m6, 'ok'), true);
@@ -185,8 +197,11 @@ test('M6: a new pause starts over; repeated reports of the same pause do not', (
     const next = run([pausedAt(PAUSE_B)], measured);
     assert.equal(next.state, M6_PAUSED);
     assert.deepEqual(next.pause, PAUSE_B);
+    // CNCjs still reports the pause just resumed until it says running
+    const resumed = run([{ type: 'resume' }, pausedAt({ ...PAUSE_A })], measured);
+    assert.equal(resumed.state, M6_RESUMED);
     // the next M6 after a resume
-    const again = run([{ type: 'resume' }, { type: 'observe', workflowState: 'running', pause: null }, pausedAt(PAUSE_B)], measured);
+    const again = run([{ type: 'observe', workflowState: 'running', pause: null }, pausedAt(PAUSE_B)], resumed);
     assert.equal(again.state, M6_PAUSED);
     assert.equal(canResume(again, 'ok'), false);
 });
@@ -211,6 +226,14 @@ test('M6: only CNCjs holding a paused program for M6 counts', () => {
     assert.equal(m6PauseOf('paused', { hold: true, holdReason: { err: true, msg: 'error:9' }, sent: 3 }), null);
     assert.equal(m6PauseOf('paused', { hold: false, holdReason: null, sent: 120 }), null);
     assert.equal(m6PauseOf('paused', null), null);
+});
+
+test('the tap gate wait follows its distance and feed', () => {
+    assert.equal(tapGateSeconds(DEFAULT_TOOL_CHANGE), 30);
+    assert.equal(tapGateSeconds({ ...DEFAULT_TOOL_CHANGE, tapGate: 4, tapGateFeed: 12 }), 20);
+    const { blocks } = toolChangeBlocks(DEFAULT_TOOL_CHANGE);
+    assert.equal(tapGateLine(blocks.pressTest), 3);
+    assert.equal(tapGateLine(blocks.zeroReference), 2);
 });
 
 // What CNCjs shows for the block marked 'b1' (3 lines), as serialport:write/read.
