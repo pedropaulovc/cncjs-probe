@@ -1,6 +1,6 @@
 {
   "name": "cncjs-probe",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "CNCjs custom widget for a FluidNC router with a 3D probe and a fixed toolsetter: setter-reference tool changes and 3D probe XY zeroing from the latched trigger, after gSender's Probe tool.",
   "keywords": [
     "cncjs",

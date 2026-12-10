@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-09
+
 - The widget now sets CNCjs's Tool Change Policy to **Ignore M6 commands**
   itself, instead of relying on the operator to keep it there: with any other
   policy a program runs through its `M6` lines (with "Send M6 commands", FluidNC
