@@ -93,7 +93,7 @@ let link = null;
 // lock (SETTER_FIRST), kept for this page only. restingReports: for each input,
 // the status reports in a row that showed it touched at rest (followRestingTouch).
 // toolPolicy: CNCjs's Tool Change Policy as last read back (checkToolPolicy),
-// state 'unread' | 'read' | 'unreadable'.
+// state 'unread' | 'read' | 'unreadable'; policyMessage: what the last check said.
 const NO_REST = { probe: 0, toolsetter: 0 };
 const ui = {
     run: 'closed',
@@ -115,6 +115,7 @@ const ui = {
     setterCheck: 'unverified',
     restingReports: NO_REST,
     toolPolicy: { state: 'unread', value: null },
+    policyMessage: null,
 };
 
 const DIRECTION_LABELS = ['Bottom Left', 'Top Left', 'Top Right', 'Bottom Right'];
@@ -495,14 +496,19 @@ const POLICY_SHORT = ['Ignore M6', 'Send M6', 'Manual (WCS)', 'Manual (TLO)', 'M
 const policyText = () => {
     if (ui.toolPolicy.state === 'unread') return 'not read yet';
     if (ui.toolPolicy.state === 'unreadable') return 'unreadable';
-    return POLICY_SHORT[ui.toolPolicy.value] ?? `policy ${ui.toolPolicy.value}`;
+    const { value } = ui.toolPolicy;
+    return (Number.isInteger(value) && POLICY_SHORT[value]) || `policy ${JSON.stringify(value)}`;
 };
-// What a pause needs to hear while the policy is not pinned, or ''.
-const policyNote = () => {
-    if (policyPinned()) return '';
-    if (ui.toolPolicy.state === 'unread') return 'CNCjs\'s Tool Change Policy is not read yet: Resume program stays locked.';
+// What a pause needs to hear once the policy read back wrong or could not be read, or ''.
+const policyWrongNote = () => {
+    if (!['read', 'unreadable'].includes(ui.toolPolicy.state) || policyPinned()) return '';
     const what = ui.toolPolicy.state === 'unreadable' ? 'could not be read' : `is ${toolPolicyLabel(ui.toolPolicy.value)}`;
     return `CNCjs's Tool Change Policy ${what}, not Ignore M6 commands, so this pause is not the widget's to resume: stop the program in CNCjs.`;
+};
+// The M6 panel's note on the policy, or '' once it is pinned.
+const policyM6Note = () => {
+    if (ui.toolPolicy.state === 'unread') return 'CNCjs\'s Tool Change Policy is not read yet: Resume program stays locked.';
+    return policyWrongNote();
 };
 
 function renderToolChange() {
@@ -515,8 +521,6 @@ function renderToolChange() {
     setProp($('tc-lock'), 'hidden', !setterLocked);
     setData($('tc-setter-check'), 'state', ui.setterCheck);
     setText($('tc-setter-check'), `Setter: ${SETTER_TEXT[ui.setterCheck]}`);
-    setData($('tc-policy'), 'state', policyPinned() ? 'pinned' : ui.toolPolicy.state);
-    setText($('tc-policy'), `M6 policy: ${policyText()}`);
     const active = m6Active(ui.m6);
     const reference = referenceState(ui.reference);
     setProp($('tc-m6'), 'hidden', !active);
@@ -526,8 +530,7 @@ function renderToolChange() {
         const msg = ui.m6.pause?.msg;
         setText($('tc-m6-title'), msg ? `Program paused at M6 (${msg})` : 'Program paused at M6');
         const resumeNote = ui.m6.state === M6_MEASURED && !canResume(ui.m6, reference) ? ` The reference reads ${reference}: Resume program stays locked.` : '';
-        const policy = policyNote();
-        setText($('tc-m6-note'), policy || `${M6_NOTES[ui.m6.state]}${resumeNote}`);
+        setText($('tc-m6-note'), policyM6Note() || `${M6_NOTES[ui.m6.state]}${resumeNote}`);
     }
     setProp($('tc-resume'), 'disabled', !canResume(ui.m6, reference) || !policyPinned() || !clickable());
 
@@ -538,8 +541,7 @@ function renderToolChange() {
 
     renderReference();
     let note = routine.reason ?? '';
-    if (!note && machine.workflowState === 'paused') note = policyNote();
-    if (!note && machine.workflowState === 'paused' && !active) note = 'The program is paused, but not at an M6: resume or stop it in CNCjs first.';
+    if (!note && machine.workflowState === 'paused' && !active) note = `The program is paused, but not at an M6: resume or stop it in CNCjs first. ${policyWrongNote()}`.trim();
     if (!note && active) note = 'Z zero and Setter reference are off while a program is paused.';
     setText($('tc-note'), note);
 
@@ -568,6 +570,12 @@ function renderTouch(lamp, text) {
     setText(text, portReady() ? TOUCH_LABELS[machine.touch] : 'No device connected');
 }
 
+// The Setup line's policy, kept up to date in either mode so it never changes on a mode switch.
+function renderPolicy() {
+    setData($('tc-policy'), 'state', policyPinned() ? 'pinned' : ui.toolPolicy.state);
+    setText($('tc-policy'), `M6 policy: ${policyText()}`);
+}
+
 function render() {
     setText($('status'), statusText());
     for (const b of document.querySelectorAll('[data-mode]')) setPressed(b, b.dataset.mode === settings.mode);
@@ -587,10 +595,13 @@ function render() {
 
     renderFields();
 
-    const message = $('message');
-    setProp(message, 'hidden', !ui.message);
-    setProp(message, 'className', `message alert alert-${ui.message?.kind ?? 'info'}`);
-    setText(message, ui.message?.text ?? '');
+    renderPolicy();
+    for (const [id, msg] of [['policy-message', ui.policyMessage], ['message', ui.message]]) {
+        const el = $(id);
+        setProp(el, 'hidden', !msg);
+        setProp(el, 'className', `message alert alert-${msg?.kind ?? 'info'}`);
+        setText(el, msg?.text ?? '');
+    }
 }
 
 // ---------- actions ----------
@@ -902,29 +913,48 @@ $('tc-resume').addEventListener('click', () => {
     render();
 });
 
-// Reads CNCjs's Tool Change Policy and pins it to Ignore M6 commands, after
-// joining a port, a port opened again and a program start. One check at a time,
-// so every answer is heard in order: one asked for meanwhile runs after it.
+// Reads CNCjs's Tool Change Policy and pins it to Ignore M6 commands, on a port
+// joined or opened again (serialport:open) and a program going to running. One
+// check at a time, so every answer is heard in order: one asked for meanwhile
+// runs after it. A lost connection, a closed port or another port forget the
+// policy (forgetToolPolicy); a check started before that is not heard.
+// Its messages go to their own alert (ui.policyMessage), so they neither hide
+// nor are hidden by a step's.
 // policyCheck: 'idle' | 'running' | 'again'
 let policyCheck = 'idle';
+let policyEpoch = 0;
+function forgetToolPolicy() {
+    policyEpoch += 1;
+    policyCheck = 'idle';
+    ui.toolPolicy = { state: 'unread', value: null };
+}
+
+function heardToolPolicy({ found, policy, error }) {
+    if (error) {
+        ui.toolPolicy = { state: 'unreadable', value: null };
+        ui.policyMessage = { text: `Could not read or set CNCjs's Tool Change Policy (${error.message}): Resume program stays locked.`, kind: 'danger' };
+        return;
+    }
+    ui.toolPolicy = { state: 'read', value: policy };
+    const was = `CNCjs Tool Change Policy was ${toolPolicyLabel(found)}`;
+    if (policy !== IGNORE_M6) ui.policyMessage = { text: `${was} and still reads ${toolPolicyLabel(policy)} after setting it to Ignore M6 commands: M6 will not pause the program, and Resume program stays locked. Set it in CNCjs's Tool widget.`, kind: 'danger' };
+    else if (found !== IGNORE_M6) ui.policyMessage = { text: `${was}; set to Ignore M6 commands.`, kind: 'warning' };
+    // pinned all along: an earlier failure no longer stands
+    else if (ui.policyMessage?.kind === 'danger') ui.policyMessage = null;
+}
+
 function checkToolPolicy() {
     if (policyCheck !== 'idle') {
         policyCheck = 'again';
         return;
     }
     policyCheck = 'running';
+    const epoch = policyEpoch;
     pinToolPolicy(cncjsToken)
-        .then(({ found, policy }) => {
-            ui.toolPolicy = { state: 'read', value: policy };
-            const was = `CNCjs Tool Change Policy was ${toolPolicyLabel(found)}`;
-            if (policy !== IGNORE_M6) say(`${was} and still reads ${toolPolicyLabel(policy)} after setting it to Ignore M6 commands: M6 will not pause the program, and Resume program stays locked. Set it in CNCjs's Tool widget.`, 'danger');
-            else if (found !== IGNORE_M6) say(`${was}; set to Ignore M6 commands.`, 'warning');
-        })
-        .catch((error) => {
-            ui.toolPolicy = { state: 'unreadable', value: null };
-            say(`Could not read or set CNCjs's Tool Change Policy (${error.message}): Resume program stays locked.`, 'danger');
-        })
-        .finally(() => {
+        .catch((error) => ({ error }))
+        .then((answer) => {
+            if (epoch !== policyEpoch) return;
+            heardToolPolicy(answer);
             const again = policyCheck === 'again';
             policyCheck = 'idle';
             render();
@@ -940,8 +970,8 @@ function onCncjs(name, ...args) {
     if (name === 'link') {
         const [state, message] = args;
         machine = { ...machine, link: state, linkMessage: message };
-        if (state === 'joined') checkToolPolicy();
         if (state !== 'joined') {
+            forgetToolPolicy();
             // nothing the controller said while the socket was down was seen
             ui.setterCheck = 'unverified';
             ui.restingReports = NO_REST;
@@ -959,6 +989,7 @@ function onCncjs(name, ...args) {
         checkToolPolicy();
     }
     if (name === 'serialport:close') {
+        forgetToolPolicy();
         // nothing CNCjs or the controller said about the closed port stands
         machine = { ...machine, portState: 'closed', activeState: null, touch: TOUCH_NONE, workflowState: null, sender: null, feeder: 'idle', feederQueue: 0 };
         abortToolChangeStep('The port closed.', 'close');
@@ -1019,10 +1050,10 @@ function onCncjs(name, ...args) {
         }
     }
     if (name === 'workflow:state') {
-        // a program start (CNCjs sends no workflow:state when a port is opened again: null is idle)
-        const started = args[0] === 'running' && [null, 'idle'].includes(machine.workflowState);
+        // a program start, or a resume: CNCjs reads the policy at each M6 it streams
+        const running = args[0] === 'running' && machine.workflowState !== 'running';
         machine = { ...machine, workflowState: args[0] };
-        if (started) checkToolPolicy();
+        if (running && portReady()) checkToolPolicy();
     }
     if (name === 'sender:status') machine = { ...machine, sender: args[0] ?? null };
     if (name === 'workflow:state' || name === 'sender:status') {
@@ -1053,6 +1084,7 @@ function usePort(port) {
     ui.autoRead = 'due';
     ui.setterCheck = 'unverified';
     ui.restingReports = NO_REST;
+    forgetToolPolicy();
     machine = { ...NO_MACHINE, port, link: port ? 'connecting' : 'no-port' };
     if (port) link = joinPort({ token: cncjsToken, port, onEvent: onCncjs });
     render();

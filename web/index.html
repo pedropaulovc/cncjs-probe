@@ -99,7 +99,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
 #tc-setter-check { margin-left: 6px; font-weight: bold; }
 #tc-setter-check[data-state="passed"] { color: var(--ok); }
 #tc-setter-check[data-state="failed"] { color: var(--off); }
-#tc-policy { margin-left: 6px; font-weight: bold; }
+#tc-policy { margin: 0 0 4px; font-size: 12px; font-weight: bold; }
 #tc-policy[data-state="pinned"] { color: var(--ok); }
 #tc-policy[data-state="read"], #tc-policy[data-state="unreadable"] { color: var(--off); }
 </style>
@@ -196,7 +196,8 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
     </div>
 
     <div>
-      <p class="lbl">Setup <span id="tc-setter-check" data-state="unverified"></span> <span id="tc-policy" data-state="unread" title="CNCjs's Tool Change Policy, as read back from CNCjs. The widget sets it to Ignore M6 commands on joining a port and at each program start; Resume program stays locked while it reads anything else."></span></p>
+      <p class="lbl">Setup <span id="tc-setter-check" data-state="unverified"></span></p>
+      <p id="tc-policy" data-state="unread" title="CNCjs's Tool Change Policy, as read back from CNCjs. The widget sets it to Ignore M6 commands on joining or reopening a port and when a program runs; Resume program stays locked while it reads anything else."></p>
       <p class="text-muted" id="tc-lock" style="margin:0 0 4px;font-size:12px">Run the Setter press test first: the buttons that search for the setter stay off until it passes in this page.</p>
       <div class="steps">
         <button type="button" class="btn btn-default" data-tc="pressTest" title="Daily, before the first tool measurement. Z goes to machine -12 at the current XY, then creeps up until you press the setter plunger. Changes no offsets.">Setter press test</button>
@@ -224,6 +225,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
   <!-- Stops whatever routine the feeder is running, from any mode -->
   <button type="button" class="btn btn-danger" id="stop" hidden>Stop</button>
 
+  <p class="message" id="policy-message" aria-live="polite" hidden></p>
   <p class="message" id="message" aria-live="polite" hidden></p>
 
   <details id="settings">
