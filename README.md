@@ -139,7 +139,7 @@ policy as read back (`M6 policy: …`). CNCjs's own Tool widget may show its old
 choice until the page is reloaded; CNCjs uses the value the widget set. While
 the policy reads anything else, or cannot be read, Resume program stays locked
 and a paused program gets a note to stop it in CNCjs; Resume program also waits
-for the first read on each connection.
+for each check's read-back, and a lost connection or closed port forgets it.
 
 With Ignore M6 commands CNCjs comments the `M6` out and pauses the program. In
 Tool change mode the widget shows "Program paused at M6 (…)" with **Go to tool

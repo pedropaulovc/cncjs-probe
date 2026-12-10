@@ -43,21 +43,21 @@ export const TOOL_POLICY_LABELS = ['Ignore M6 commands', 'Send M6 commands', 'Ma
 export const toolPolicyLabel = (policy) => (Number.isInteger(policy) && TOOL_POLICY_LABELS[policy]) || `policy ${JSON.stringify(policy)}`;
 
 // -> the policy CNCjs holds, as stored: a missing key is 0, as CNCjs reads it;
-// anything else (null, "0") is returned as is and is not 0.
-export async function getToolPolicy(token) {
-    const tool = await cncjsApi('/api/tool', token, { signal: AbortSignal.timeout(5000) });
+// anything else (null, "0") is returned as is and is not 0. signal aborts it.
+export async function getToolPolicy(token, signal) {
+    const tool = await cncjsApi('/api/tool', token, { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
     if (typeof tool !== 'object' || Array.isArray(tool)) throw new Error('CNCjs did not answer /api/tool with its tool settings.');
     return Object.hasOwn(tool, 'toolChangePolicy') ? tool.toolChangePolicy : IGNORE_M6;
 }
 
 // Pins the policy to Ignore M6 commands. -> { found, policy }: what CNCjs held,
 // and what it holds after (read back when it was changed). Throws when CNCjs
-// cannot be read or written.
-export async function pinToolPolicy(token) {
-    const found = await getToolPolicy(token);
+// cannot be read or written, or once signal aborts it (nothing is sent after).
+export async function pinToolPolicy(token, signal) {
+    const found = await getToolPolicy(token, signal);
     if (found === IGNORE_M6) return { found, policy: found };
-    await cncjsApi('/api/tool', token, { method: 'POST', body: JSON.stringify({ toolChangePolicy: IGNORE_M6 }), signal: AbortSignal.timeout(5000) });
-    return { found, policy: await getToolPolicy(token) };
+    await cncjsApi('/api/tool', token, { method: 'POST', body: JSON.stringify({ toolChangePolicy: IGNORE_M6 }), signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
+    return { found, policy: await getToolPolicy(token, signal) };
 }
 
 let ioLoading = null;

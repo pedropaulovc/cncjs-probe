@@ -1203,7 +1203,7 @@ test('embedded in CNCjs, a missing Tool Change Policy counts as Ignore M6 comman
     }
 });
 
-test('embedded in CNCjs, a program start checks the Tool Change Policy again and sets it back', async () => {
+test('embedded in CNCjs, a program start or resume checks the Tool Change Policy again and sets it back', async () => {
     const tool = cncjsTool({ policy: 0 });
     const page = await toolChangeSetup({ offsets: OFFSETS, tool });
     const { ctx, w, fire, errors } = page;
@@ -1220,6 +1220,14 @@ test('embedded in CNCjs, a program start checks the Tool Change Policy again and
         assert.deepEqual(tool.posts, [{ toolChangePolicy: 0 }]);
         assert.equal(tool.policy, 0);
         assert.equal(await policyText(w), 'M6 policy: Ignore M6');
+
+        // changed again while the program is paused; the resume checks it
+        await fire('workflow:state', 'paused');
+        tool.policy = 2;
+        await fire('workflow:state', 'running');
+        const again = 'CNCjs Tool Change Policy was Manual Tool Change (WCS); set to Ignore M6 commands.';
+        assert.equal(await until(async () => (await policyMessage(w)) === again), true);
+        assert.deepEqual(tool.posts, [{ toolChangePolicy: 0 }, { toolChangePolicy: 0 }]);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -1244,14 +1252,16 @@ test('embedded in CNCjs, an unreadable Tool Change Policy keeps Resume program l
         assert.equal(await button('Resume program').isDisabled(), true);
         assert.match(await w.locator('#tc-m6-note').innerText(), /Tool Change Policy could not be read, not Ignore M6 commands/);
 
-        // CNCjs answers again; the port is closed and opened again
+        // CNCjs answers again, already on Ignore M6; the port is closed and opened again
         tool.broken = false;
+        tool.policy = 0;
         await fire('serialport:close', { port: 'COM7' });
         assert.equal(await policyText(w), 'M6 policy: not read yet');
+        assert.equal(await w.locator('#policy-message').isVisible(), false);
         await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
         assert.equal(await until(async () => (await policyText(w)) === 'M6 policy: Ignore M6'), true);
-        assert.equal(await policyMessage(w), 'CNCjs Tool Change Policy was Send M6 commands; set to Ignore M6 commands.');
-        assert.deepEqual(tool.posts, [{ toolChangePolicy: 0 }]);
+        assert.equal(await w.locator('#policy-message').isVisible(), false);
+        assert.deepEqual(tool.posts, []);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();

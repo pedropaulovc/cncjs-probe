@@ -914,19 +914,18 @@ $('tc-resume').addEventListener('click', () => {
 });
 
 // Reads CNCjs's Tool Change Policy and pins it to Ignore M6 commands, on a port
-// joined or opened again (serialport:open) and a program going to running. One
-// check at a time, so every answer is heard in order: one asked for meanwhile
-// runs after it. A lost connection, a closed port or another port forget the
-// policy (forgetToolPolicy); a check started before that is not heard.
-// Its messages go to their own alert (ui.policyMessage), so they neither hide
-// nor are hidden by a step's.
-// policyCheck: 'idle' | 'running' | 'again'
-let policyCheck = 'idle';
-let policyEpoch = 0;
+// joined or opened again (serialport:open) and a program going to running. Each
+// check starts from nothing (forgetToolPolicy): Resume program stays locked until
+// it is heard. A lost connection, a closed port or another port forget the policy
+// too. Forgetting aborts the check in flight, so a superseded check neither
+// writes to CNCjs nor is heard. Its messages go to their own alert
+// (ui.policyMessage), so they neither hide nor are hidden by a step's.
+let policyAbort = new AbortController();
 function forgetToolPolicy() {
-    policyEpoch += 1;
-    policyCheck = 'idle';
+    policyAbort.abort();
+    policyAbort = new AbortController();
     ui.toolPolicy = { state: 'unread', value: null };
+    ui.policyMessage = null;
 }
 
 function heardToolPolicy({ found, policy, error }) {
@@ -937,28 +936,22 @@ function heardToolPolicy({ found, policy, error }) {
     }
     ui.toolPolicy = { state: 'read', value: policy };
     const was = `CNCjs Tool Change Policy was ${toolPolicyLabel(found)}`;
-    if (policy !== IGNORE_M6) ui.policyMessage = { text: `${was} and still reads ${toolPolicyLabel(policy)} after setting it to Ignore M6 commands: M6 will not pause the program, and Resume program stays locked. Set it in CNCjs's Tool widget.`, kind: 'danger' };
-    else if (found !== IGNORE_M6) ui.policyMessage = { text: `${was}; set to Ignore M6 commands.`, kind: 'warning' };
-    // pinned all along: an earlier failure no longer stands
-    else if (ui.policyMessage?.kind === 'danger') ui.policyMessage = null;
+    if (policy !== IGNORE_M6) {
+        ui.policyMessage = { text: `${was} and still reads ${toolPolicyLabel(policy)} after setting it to Ignore M6 commands: M6 will not pause the program, and Resume program stays locked. Set it in CNCjs's Tool widget.`, kind: 'danger' };
+        return;
+    }
+    if (found !== IGNORE_M6) ui.policyMessage = { text: `${was}; set to Ignore M6 commands.`, kind: 'warning' };
 }
 
 function checkToolPolicy() {
-    if (policyCheck !== 'idle') {
-        policyCheck = 'again';
-        return;
-    }
-    policyCheck = 'running';
-    const epoch = policyEpoch;
-    pinToolPolicy(cncjsToken)
+    forgetToolPolicy();
+    const { signal } = policyAbort;
+    pinToolPolicy(cncjsToken, signal)
         .catch((error) => ({ error }))
         .then((answer) => {
-            if (epoch !== policyEpoch) return;
+            if (signal.aborted) return;
             heardToolPolicy(answer);
-            const again = policyCheck === 'again';
-            policyCheck = 'idle';
             render();
-            if (again) checkToolPolicy();
         });
 }
 
