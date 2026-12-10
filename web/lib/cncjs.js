@@ -31,6 +31,32 @@ export async function cncjsApi(path, token, init = {}) {
     return body;
 }
 
+// CNCjs's Tool Change Policy (tool.toolChangePolicy in its .cncrc) decides what
+// its sender does with each M6 it streams; the server reads it again for every
+// M6, so the server's value is the one that counts, whatever CNCjs's Tool widget
+// shows. Only 0 ("Ignore M6 commands") comments the M6 out and pauses the
+// program, which the widget's M6 panel needs. 1 sends the M6 on (FluidNC without
+// an ATC acks it and carries on), 2-4 run CNCjs's own tool change.
+export const IGNORE_M6 = 0;
+export const TOOL_POLICY_LABELS = ['Ignore M6 commands', 'Send M6 commands', 'Manual Tool Change (WCS)', 'Manual Tool Change (TLO)', 'Manual Tool Change (Custom Probing)'];
+export const toolPolicyLabel = (policy) => TOOL_POLICY_LABELS[policy] ?? `policy ${policy}`;
+
+// -> the policy CNCjs holds. A missing key is 0, as CNCjs reads it.
+export async function getToolPolicy(token) {
+    const tool = await cncjsApi('/api/tool', token, { signal: AbortSignal.timeout(5000) });
+    return Number(tool.toolChangePolicy ?? IGNORE_M6);
+}
+
+// Pins the policy to Ignore M6 commands. -> { found, policy }: what CNCjs held,
+// and what it holds after (read back when it was changed). Throws when CNCjs
+// cannot be read or written.
+export async function pinToolPolicy(token) {
+    const found = await getToolPolicy(token);
+    if (found === IGNORE_M6) return { found, policy: found };
+    await cncjsApi('/api/tool', token, { method: 'POST', body: JSON.stringify({ toolChangePolicy: IGNORE_M6 }), signal: AbortSignal.timeout(5000) });
+    return { found, policy: await getToolPolicy(token) };
+}
+
 let ioLoading = null;
 const loadSocketIo = () => {
     if (window.io) return Promise.resolve(window.io);

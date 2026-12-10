@@ -36,7 +36,13 @@ window.io = { connect(url, opts) {
   return socket;
 } };`;
 
-const serveWidget = async (ctx, controllers) => {
+// Stands in for CNCjs's tool settings (tool.toolChangePolicy in .cncrc, served at
+// GET/POST /api/tool). policy undefined: the key is missing. stuck: a POST
+// answers like CNCjs but leaves the policy as it was. Counts the reads and keeps
+// what was posted.
+const cncjsTool = ({ policy, stuck = false } = {}) => ({ policy, stuck, gets: 0, posts: [] });
+
+const serveWidget = async (ctx, controllers, tool = cncjsTool()) => {
     await ctx.route(/^http:\/\/(cncjs|widget)\.test\//, async (route) => {
         const url = new URL(route.request().url());
         if (url.pathname.startsWith('/probe/')) {
@@ -49,6 +55,18 @@ const serveWidget = async (ctx, controllers) => {
         }
         if (url.pathname === '/socket.io/socket.io.js') return route.fulfill({ contentType: 'text/javascript', body: FAKE_SOCKET_IO });
         if (url.pathname === '/api/controllers') return route.fulfill({ contentType: 'application/json', body: JSON.stringify(controllers()) });
+        if (url.pathname === '/api/tool') {
+            const request = route.request();
+            if (request.headers().authorization !== 'Bearer tok123') return route.fulfill({ status: 401, contentType: 'application/json', body: '{"msg":"No authorization token was found"}' });
+            if (request.method() === 'POST') {
+                const body = request.postDataJSON();
+                tool.posts.push(body);
+                if (!tool.stuck) tool.policy = body.toolChangePolicy;
+                return route.fulfill({ contentType: 'application/json', body: '{"err":false}' });
+            }
+            tool.gets += 1;
+            return route.fulfill({ contentType: 'application/json', body: JSON.stringify(tool.policy === undefined ? {} : { toolChangePolicy: tool.policy }) });
+        }
         // CNCjs 1.11.5 bundles Bootstrap 3.3.7 in its main.css
         if (url.pathname === '/main.css') return route.fulfill({ contentType: 'text/css', body: `${await bootstrapCss}\nbody{min-width:960px}` });
         return route.fulfill({ contentType: 'text/html', body: `<!doctype html><head><link rel="stylesheet" href="/main.css"></head><body><iframe name="w"
@@ -82,10 +100,10 @@ const grblState = ({ activeState = 'Idle', pinState = '', units = 'G21' } = {}) 
 const ZERO = { mode: 'zero' };
 
 // settings: what controller:settings reports (null: not reported yet); saved: the
-// widget's stored settings.
-async function embedded({ settings = { settings: { $10: '1' } }, widget, saved } = {}) {
+// widget's stored settings; tool: CNCjs's tool settings (cncjsTool).
+async function embedded({ settings = { settings: { $10: '1' } }, widget, saved, tool = cncjsTool() } = {}) {
     const ctx = await browser.newContext({ viewport: { width: 1000, height: 1500 } });
-    await serveWidget(ctx, OPEN_PORT);
+    await serveWidget(ctx, OPEN_PORT, tool);
     if (saved) await ctx.addInitScript((value) => localStorage.setItem('cncjs-probe:settings', value), JSON.stringify(saved));
     const host = await ctx.newPage();
     const errors = [];
@@ -103,7 +121,7 @@ async function embedded({ settings = { settings: { $10: '1' } }, widget, saved }
         await fire('controller:state', 'Grbl', grblState());
         await fire('workflow:state', 'idle');
     }
-    return { ctx, host, w, fire, emitted, errors };
+    return { ctx, host, w, fire, emitted, errors, tool };
 }
 
 const summaryMarker = (frame) => frame.locator('#settings > summary').evaluate((s) => {
@@ -469,9 +487,11 @@ const sentBlocks = async (page) => (await page.emitted()).filter((e) => e[0] ===
 const IDLE_REPORT = '<Idle|MPos:-100.000,-50.000,-5.000|FS:0,0>';
 
 // Tool change mode on an idle machine: the widget reads $# by itself first;
-// `offsets` are the controller's reply.
-const toolChangeSetup = async ({ offsets = [] } = {}) => {
-    const page = await embedded();
+// `offsets` are the controller's reply. joined(page) runs in Zero, before the
+// mode switch clears the message.
+const toolChangeSetup = async ({ offsets = [], tool, joined } = {}) => {
+    const page = await embedded({ tool });
+    if (joined) await joined(page);
     await page.w.getByRole('button', { name: 'Tool change', exact: true }).click();
     const feeder = cncjsFeeder(page);
     await feeder.take();
@@ -1113,5 +1133,90 @@ test('embedded in CNCjs, a status report that changes nothing writes nothing to 
         } finally {
             await ctx.close();
         }
+    }
+});
+
+const policyText = (w) => w.locator('#tc-policy').innerText();
+
+test('embedded in CNCjs, the widget sets CNCjs\'s Tool Change Policy from Send M6 to Ignore M6 commands and reads it back', async () => {
+    const tool = cncjsTool({ policy: 1 });
+    const said = 'CNCjs Tool Change Policy was Send M6 commands; set to Ignore M6 commands.';
+    const joined = async ({ w }) => assert.equal(await until(async () => (await w.locator('#message').innerText()) === said), true);
+    const page = await toolChangeSetup({ offsets: OFFSETS, tool, joined });
+    const { ctx, w, errors } = page;
+    try {
+        assert.equal(await until(async () => (await policyText(w)) === 'M6 policy: Ignore M6'), true);
+        assert.equal(tool.policy, 0);
+        assert.ok(tool.posts.length > 0);
+        assert.ok(tool.posts.every((body) => JSON.stringify(body) === '{"toolChangePolicy":0}'));
+        // read, set, read back
+        assert.ok(tool.gets >= 2);
+        await measuredAtM6(page);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, a Tool Change Policy that reads back other than Ignore M6 keeps Resume program locked and says to stop the program', async () => {
+    const tool = cncjsTool({ policy: 1, stuck: true });
+    const said = /^CNCjs Tool Change Policy was Send M6 commands and still reads Send M6 commands after setting it to Ignore M6 commands/;
+    const joined = async ({ w }) => assert.equal(await until(async () => said.test(await w.locator('#message').innerText())), true);
+    const page = await toolChangeSetup({ offsets: OFFSETS, tool, joined });
+    const { ctx, w, fire, errors, feeder, start, reply, button } = page;
+    try {
+        assert.equal(await until(async () => (await policyText(w)) === 'M6 policy: Send M6'), true);
+        assert.ok(tool.posts.length > 0);
+        await fire('workflow:state', 'paused');
+        await fire('sender:status', { hold: true, holdReason: { data: 'M6', msg: 'M6 T2' }, sent: 120, total: 900, received: 120 });
+        await page.passSetter();
+        await start('Measure tool');
+        await feeder.through(feeder.total() - 1);
+        await feeder.step({ replies: ['[G54:0.000,0.000,-165.500]', '[G59.3:-165.500,1.000,-30.644]'] });
+        await reply(IDLE_REPORT);
+        // measured with the reference OK, which alone would unlock it
+        assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'ok');
+        assert.equal(await button('Resume program').isDisabled(), true);
+        assert.match(await w.locator('#tc-m6-note').innerText(), /Tool Change Policy is Send M6 commands, not Ignore M6 commands.*stop the program in CNCjs/);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, a missing Tool Change Policy counts as Ignore M6 commands and nothing is posted', async () => {
+    const tool = cncjsTool();
+    const page = await toolChangeSetup({ offsets: OFFSETS, tool });
+    const { ctx, w, errors } = page;
+    try {
+        assert.equal(await until(async () => (await policyText(w)) === 'M6 policy: Ignore M6'), true);
+        assert.ok(tool.gets > 0);
+        assert.deepEqual(tool.posts, []);
+        assert.equal(tool.policy, undefined);
+        assert.equal(await w.locator('#message').isVisible(), false);
+        await measuredAtM6(page);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+test('embedded in CNCjs, a program start checks the Tool Change Policy again and sets it back', async () => {
+    const tool = cncjsTool({ policy: 0 });
+    const page = await toolChangeSetup({ offsets: OFFSETS, tool });
+    const { ctx, w, fire, errors, message } = page;
+    try {
+        assert.equal(await until(async () => (await policyText(w)) === 'M6 policy: Ignore M6'), true);
+        assert.deepEqual(tool.posts, []);
+        // changed in CNCjs's Tool widget after the widget joined
+        tool.policy = 3;
+        await fire('workflow:state', 'running');
+        assert.equal(await until(async () => tool.posts.length === 1 && (await message()).length > 0), true);
+        assert.equal(await message(), 'CNCjs Tool Change Policy was Manual Tool Change (TLO); set to Ignore M6 commands.');
+        assert.equal(tool.policy, 0);
+        assert.equal(await policyText(w), 'M6 policy: Ignore M6');
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
     }
 });

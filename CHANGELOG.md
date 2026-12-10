@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+- The widget now sets CNCjs's Tool Change Policy to **Ignore M6 commands**
+  itself, instead of relying on the operator to keep it there: with any other
+  policy a program runs through its `M6` lines (with "Send M6 commands", FluidNC
+  without an ATC acks them and carries on) or CNCjs runs its own tool change.
+  On joining a port, on a port opened again and at each program start it reads
+  the policy from CNCjs, sets it if needed, reads it back and says what it
+  changed. The Setup line shows the policy read back; while it is anything else
+  or cannot be read, Resume program stays locked and a paused program gets a
+  note to stop it in CNCjs.
+
 ## [0.2.0] - 2026-12-07
 
 - New **Tool change** mode, the first tab and the default: the setter-reference
