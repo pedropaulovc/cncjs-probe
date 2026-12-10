@@ -31,6 +31,35 @@ export async function cncjsApi(path, token, init = {}) {
     return body;
 }
 
+// CNCjs's Tool Change Policy (tool.toolChangePolicy in its .cncrc) decides what
+// its sender does with each M6 it streams; the server reads it again for every
+// M6 and compares it with ===, so the server's value is the one that counts,
+// whatever CNCjs's Tool widget shows. Only the number 0 ("Ignore M6 commands")
+// comments the M6 out and pauses the program, which the widget's M6 panel needs.
+// 1 sends the M6 on (FluidNC without an ATC acks it and carries on), 2-4 run
+// CNCjs's own tool change.
+export const IGNORE_M6 = 0;
+export const TOOL_POLICY_LABELS = ['Ignore M6 commands', 'Send M6 commands', 'Manual Tool Change (WCS)', 'Manual Tool Change (TLO)', 'Manual Tool Change (Custom Probing)'];
+export const toolPolicyLabel = (policy) => (Number.isInteger(policy) && TOOL_POLICY_LABELS[policy]) || `policy ${JSON.stringify(policy)}`;
+
+// -> the policy CNCjs holds, as stored: a missing key is 0, as CNCjs reads it;
+// anything else (null, "0") is returned as is and is not 0. signal aborts it.
+export async function getToolPolicy(token, signal) {
+    const tool = await cncjsApi('/api/tool', token, { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
+    if (typeof tool !== 'object' || Array.isArray(tool)) throw new Error('CNCjs did not answer /api/tool with its tool settings.');
+    return Object.hasOwn(tool, 'toolChangePolicy') ? tool.toolChangePolicy : IGNORE_M6;
+}
+
+// Pins the policy to Ignore M6 commands. -> { found, policy }: what CNCjs held,
+// and what it holds after (read back when it was changed). Throws when CNCjs
+// cannot be read or written, or once signal aborts it (nothing is sent after).
+export async function pinToolPolicy(token, signal) {
+    const found = await getToolPolicy(token, signal);
+    if (found === IGNORE_M6) return { found, policy: found };
+    await cncjsApi('/api/tool', token, { method: 'POST', body: JSON.stringify({ toolChangePolicy: IGNORE_M6 }), signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
+    return { found, policy: await getToolPolicy(token, signal) };
+}
+
 let ioLoading = null;
 const loadSocketIo = () => {
     if (window.io) return Promise.resolve(window.io);

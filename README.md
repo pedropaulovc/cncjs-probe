@@ -130,11 +130,22 @@ slow touch, and the tap gate less than 12 mm (the press test creeps up from
 
 ### M6 in a program
 
-Keep CNCjs's Tool Change Policy (Tool widget) on **Ignore M6 commands**. CNCjs
-then comments the `M6` out and pauses the program. In Tool change mode the
-widget shows "Program paused at M6 (…)" with **Go to tool change**, **Measure
-tool** and **Resume program**. Resume program sends CNCjs's `gcode:resume`, the
-same command as the toolbar's Resume, and is only enabled once a Measure finished
+The widget keeps CNCjs's Tool Change Policy on **Ignore M6 commands** by itself:
+each time it joins a port (or the port is opened again) and each time a program
+starts or resumes, it reads the policy from CNCjs (`GET /api/tool`), sets it to
+Ignore M6 commands if it is anything else, reads it back, and says what it found
+and changed in its own alert above the step messages. The Setup line shows the
+policy as read back (`M6 policy: …`). CNCjs's own Tool widget may show its old
+choice until the page is reloaded; CNCjs uses the value the widget set. While
+the policy reads anything else, or cannot be read, Resume program stays locked
+and a paused program gets a note to stop it in CNCjs; Resume program also waits
+for each check's read-back, and a lost connection or closed port forgets it.
+
+With Ignore M6 commands CNCjs comments the `M6` out and pauses the program. In
+Tool change mode the widget shows "Program paused at M6 (…)" with **Go to tool
+change**, **Measure tool** and **Resume program**. Resume program sends CNCjs's
+`gcode:resume`, the same command as the toolbar's Resume, and is only enabled
+once a Measure finished
 during this pause with the reference reading OK. Sending Go or Measure, a failed
 line, Stop, an alarm, a controller reset or a Zero routine lock it again; a new
 `M6`, stopping the program or closing the port starts over. Z zero and Setter

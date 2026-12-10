@@ -99,6 +99,9 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
 #tc-setter-check { margin-left: 6px; font-weight: bold; }
 #tc-setter-check[data-state="passed"] { color: var(--ok); }
 #tc-setter-check[data-state="failed"] { color: var(--off); }
+#tc-policy { margin: 0 0 4px; font-size: 12px; font-weight: bold; }
+#tc-policy[data-state="pinned"] { color: var(--ok); }
+#tc-policy[data-state="read"], #tc-policy[data-state="unreadable"] { color: var(--off); }
 </style>
 </head>
 <body>
@@ -157,7 +160,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
   </section>
 
   <section id="tool-change" aria-label="Tool change" hidden>
-    <p class="text-muted" style="margin:0;font-size:12px">Measures each tool on a fixed setter against a reference the controller keeps: work Z0 in G54 Z, the setter reference R in G59.3 Z, a copy of G54 Z in G59.3 X, and G59.3 Y = 1 once a reference is stored. Positions are machine mm (Settings). Keep CNCjs's Tool Change Policy on <strong>Ignore M6 commands</strong>.</p>
+    <p class="text-muted" style="margin:0;font-size:12px">Measures each tool on a fixed setter against a reference the controller keeps: work Z0 in G54 Z, the setter reference R in G59.3 Z, a copy of G54 Z in G59.3 X, and G59.3 Y = 1 once a reference is stored. Positions are machine mm (Settings). The widget keeps CNCjs's Tool Change Policy on <strong>Ignore M6 commands</strong>.</p>
 
     <div class="panel" id="tc-m6" role="region" aria-labelledby="tc-m6-title" hidden>
       <h2 id="tc-m6-title">Program paused at M6</h2>
@@ -194,6 +197,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
 
     <div>
       <p class="lbl">Setup <span id="tc-setter-check" data-state="unverified"></span></p>
+      <p id="tc-policy" data-state="unread" title="CNCjs's Tool Change Policy, as read back from CNCjs. The widget sets it to Ignore M6 commands on joining or reopening a port and when a program runs; Resume program stays locked while it reads anything else."></p>
       <p class="text-muted" id="tc-lock" style="margin:0 0 4px;font-size:12px">Run the Setter press test first: the buttons that search for the setter stay off until it passes in this page.</p>
       <div class="steps">
         <button type="button" class="btn btn-default" data-tc="pressTest" title="Daily, before the first tool measurement. Z goes to machine -12 at the current XY, then creeps up until you press the setter plunger. Changes no offsets.">Setter press test</button>
@@ -221,6 +225,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
   <!-- Stops whatever routine the feeder is running, from any mode -->
   <button type="button" class="btn btn-danger" id="stop" hidden>Stop</button>
 
+  <p class="message" id="policy-message" aria-live="polite" hidden></p>
   <p class="message" id="message" aria-live="polite" hidden></p>
 
   <details id="settings">
