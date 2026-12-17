@@ -88,7 +88,7 @@ test('session state persists per port and drops corrupt or cross-port entries', 
     const session = {
         setterCheck: 'passed',
         setterToken: 482917,
-        restoreUnits: 'G20',
+        restoreUnits: 'aborted',
         m6: { state: 'measured', pause: { line: 120, msg: 'M6 T2', name: 'part.nc', total: 900 } },
         tcResult: { wcs: 'G55', before: -180.5, after: -165.2 },
     };

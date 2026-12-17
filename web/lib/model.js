@@ -18,7 +18,7 @@ export const SESSION_STORAGE_KEY = 'cncjs-probe:session';
 
 const MODES = ['toolChange', 'zero'];
 const SETTER_STATES = ['unverified', 'passed', 'failed'];
-const RESTORE_UNITS = ['none', 'G20'];
+const RESTORE_UNITS = ['none', 'aborted'];
 const M6_STATES = [M6_NONE, M6_PAUSED, M6_PARKED, M6_MEASURED, M6_RESUMED];
 
 export const defaultSettings = () => ({
@@ -143,7 +143,7 @@ export const saveSession = (storage, port, session) => {
             port,
             setterCheck: session.setterCheck,
             setterToken: session.setterToken ?? null,
-            restoreUnits: session.restoreUnits ?? 'none',
+            restoreUnits: session.restoreUnits === 'aborted' ? 'aborted' : 'none',
             m6: session.m6,
             tcResult: session.tcResult,
         }));

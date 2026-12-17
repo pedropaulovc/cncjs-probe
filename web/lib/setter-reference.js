@@ -111,7 +111,9 @@ const DEBUG_VALUE = /^\[MSG:INFO:\s*Value is ([^\]]+)\]$/i;
 export const parseDebugValue = (line) => {
     const match = DEBUG_VALUE.exec(String(line ?? '').trim());
     if (!match) return null;
-    const value = Number(match[1].trim());
+    const text = match[1].trim();
+    if (text === '') return null;
+    const value = Number(text);
     return Number.isFinite(value) ? value : null;
 };
 

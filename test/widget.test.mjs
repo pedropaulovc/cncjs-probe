@@ -1116,20 +1116,21 @@ test('embedded in CNCjs, a passed setter verifies #<_cncjs_setter_ok> across rec
         await fire('connect');
         await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
         assert.equal(await until(async () => (await sentBlocks(page)).at(-1)?.[0] === verifyBlock[0]), true);
-        // an aborted automatic verify block retries automatically instead of wedging
+        // an error on the verify block fails safe to not verified with no retry loop
+        const beforeError = (await sentBlocks(page)).length;
         await feeder.take();
         await feeder.step({ replies: ['error:9'], ack: false });
-        assert.equal(await setterState(), 'Setter: verifying…');
+        assert.equal(await setterState(), 'Setter: not verified');
+        assert.equal((await sentBlocks(page)).length, beforeError);
         await fire('controller:state', 'Grbl', grblState());
-        await finishVerify({ token });
-        assert.equal(await setterState(), 'Setter: passed');
 
-        // port close + reopen without controller reset or homing
+        // passing again, then port close + reopen without controller reset or homing verifies cleanly
+        const token2 = await passSetter();
         await fire('serialport:close', { port: 'COM7' });
         assert.equal(await setterState(), 'Setter: verifying…');
         await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
         await fire('controller:state', 'Grbl', grblState());
-        await finishVerify({ token });
+        await finishVerify({ token: token2 });
         assert.equal(await setterState(), 'Setter: passed');
         for (const name of SETTER_BUTTONS) assert.equal(await button(name).isDisabled(), false, name);
 
@@ -1144,7 +1145,7 @@ test('embedded in CNCjs, a passed setter verifies #<_cncjs_setter_ok> across rec
         assert.equal(await setterState(), 'Setter: verifying…');
         for (const name of SETTER_BUTTONS) assert.equal(await button(name).isDisabled(), true, `${name} while verifying`);
         await fire('controller:settings', 'Grbl', { settings: { $10: '1' } });
-        await finishVerify({ token });
+        await finishVerify({ token: token2 });
         assert.equal(await setterState(), 'Setter: passed');
 
         // reload after an overnight reboot: even if a 3D probe ran ([PRB:...:1]), missing token re-locks the setter
@@ -1225,6 +1226,12 @@ test('embedded in CNCjs, M6 measured progress survives reload for the same M6 bu
         assert.equal(await button('Resume program').isDisabled(), false);
         await reloadAndJoin('paused', { hold: true, holdReason: { data: 'M0', msg: 'M0' }, name: 'other.nc', sent: 120, total: 900, received: 120 });
         assert.equal(await w.locator('#tc-m6').isVisible(), false);
+
+        // socket disconnect also clears stale sender so reconnect waits for a fresh sender:status
+        await fire('sender:status', m6Sender);
+        assert.equal(await w.locator('#tc-m6').isVisible(), true);
+        await fire('disconnect');
+        assert.equal(await w.locator('#tc-m6').isVisible(), false);
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();
@@ -1257,18 +1264,19 @@ test('embedded in CNCjs, active WCS G55 works, unsupported G59.3 blocks offset w
         assert.equal(await w.locator('#tc-state').innerText(), 'Wrong WCS');
         assert.match(await w.locator('#tc-state-note').innerText(), /stored for G54, but the active WCS is G55/);
 
-        // during an M6 pause in G55 + G20, Measure aborts after switching to G21: warns and locks Resume until G20 is restored
+        // during an M6 pause in G55 + G20, Measure aborts after switching to G21:
+        // even when CNCjs's parserstate stays stale at G20 across ALARM + $X unlock, restoreUnits stays aborted
         await fire('workflow:state', 'paused');
         await fire('sender:status', { hold: true, holdReason: { data: 'M6', msg: 'M6 T2' }, name: 'inch.nc', sent: 120, total: 900, received: 120 });
         await start('Measure tool');
         await feeder.through(5);
-        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G21', activeState: 'Run' }));
         await feeder.step({ replies: ['[PRB:0.000,0.000,0.000:0]', 'ALARM:5 (Probe fail)'], ack: false });
-        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G21', activeState: 'Alarm' }));
+        // CNCjs still reports stale modal units G20 during Alarm and on first Idle after $X unlock
+        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20', activeState: 'Alarm' }));
         assert.match(await message(), /Modal units were switched to G21; run Status or send G20 to restore inches/);
-        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G21' }));
+        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20' }));
 
-        // retrying Measure while stuck in G21 sends G20 directly (does not save G21!) and restores G20 at the end
+        // retrying Measure still sends G20 directly (does not save stuck G21!) and restores G20 at the end
         await start('Measure tool');
         assert.equal(feeder.lines().includes('#<_probe_metric>=#<_metric>'), false);
         assert.equal(feeder.lines().at(-2), 'G20');
@@ -1292,6 +1300,21 @@ test('embedded in CNCjs, active WCS G55 works, unsupported G59.3 blocks offset w
         await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G21' }));
         await start('Status');
         assert.equal(feeder.lines()[0], 'G20 G94 G90 G49');
+        await feeder.through(feeder.total());
+        await reply(IDLE_REPORT);
+
+        // if a G20 block aborts and the operator moves on to a new metric job (workflow running),
+        // restoreUnits clears so the metric job is not forced into G20
+        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20' }));
+        await start('Go to tool change');
+        await feeder.through(3);
+        await w.getByRole('button', { name: 'Stop', exact: true }).click();
+        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G21' }));
+        await fire('workflow:state', 'idle');
+        await fire('workflow:state', 'running');
+        await fire('workflow:state', 'idle');
+        await start('Status');
+        assert.equal(feeder.lines()[0], 'G94 G90 G49');
         await feeder.through(feeder.total());
         await reply(IDLE_REPORT);
         assert.deepEqual(errors, []);

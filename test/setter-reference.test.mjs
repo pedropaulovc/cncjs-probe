@@ -156,7 +156,7 @@ test('$# lines: G54-G59, G59.3 and TLO are read; FluidNC D debug values are pars
     for (const line of ['[G28:0,0,0]', '[PRB:-531.006,-150.781,-211.238:1]', '[G54:0.000,,1.000]', '[G54:a,b,c]', 'ok', '[MSG:G54]']) {
         assert.equal(parseOffsetLine(line), null, line);
     }
-    for (const line of ['[MSG:INFO: Value is nope]', '[G54:0,0,0]', 'ok']) {
+    for (const line of ['[MSG:INFO: Value is nope]', '[MSG:INFO: Value is ]', '[MSG:INFO: Value is   ]', '[G54:0,0,0]', 'ok']) {
         assert.equal(parseDebugValue(line), null, line);
     }
 });
