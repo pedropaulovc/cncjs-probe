@@ -899,6 +899,7 @@ test('embedded in CNCjs, a lost connection or a reopened port ends the block in 
         assert.match(await message(), /^The connection to CNCjs was lost\. Go to tool change did not finish\. Check where the machine is/);
         await fire('connect');
         await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
+        await fire('controller:state', 'Grbl', grblState());
         // once joined again the port is read again, then everything is free
         assert.equal(await until(async () => (await sentBlocks(page)).length === 3), true);
         await feeder.take();
@@ -1110,11 +1111,12 @@ test('embedded in CNCjs, a passed setter verifies #<_cncjs_setter_ok> across rec
     };
     try {
         const token = await passSetter();
-        // transient socket disconnect downgrades to verifying… and locks setter buttons until confirmed
+        // transient socket disconnect downgrades to verifying… and waits for serialport:open + controller:state
         await fire('disconnect');
         assert.equal(await setterState(), 'Setter: verifying…');
         await fire('connect');
         await fire('serialport:open', { port: 'COM7', baudrate: 115200, controllerType: 'Grbl', inuse: true });
+        await fire('controller:state', 'Grbl', grblState());
         assert.equal(await until(async () => (await sentBlocks(page)).at(-1)?.[0] === verifyBlock[0]), true);
         // an error on the verify block fails safe to not verified with no retry loop
         const beforeError = (await sentBlocks(page)).length;
@@ -1292,14 +1294,40 @@ test('embedded in CNCjs, active WCS G55 works, unsupported G59.3 blocks offset w
         assert.equal(await w.locator('#tc-diff').innerText(), 'The new tool is 10.250 mm longer than the previous one.');
         assert.equal(await button('Resume program').isDisabled(), false);
 
-        // if Go aborts after Measure on a G20 machine, Status restores G20
+        // if Go aborts after Measure on a G20 machine, stopping the paused job (paused -> idle) keeps Status restoring G20
         await start('Go to tool change');
         await feeder.through(3);
         await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G21', activeState: 'Run' }));
         await w.getByRole('button', { name: 'Stop', exact: true }).click();
         await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G21' }));
+        await fire('workflow:state', 'idle');
         await start('Status');
         assert.equal(feeder.lines()[0], 'G20 G94 G90 G49');
+        await feeder.through(feeder.total());
+        await reply(IDLE_REPORT);
+
+        // manual G20 from CNCjs console clears restoreUnits once acked (even if parserstate stayed stale at G20),
+        // while a rejected G20 (error:9) keeps it armed
+        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20' }));
+        await start('Go to tool change');
+        await feeder.through(3);
+        await w.getByRole('button', { name: 'Stop', exact: true }).click();
+        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20' }));
+        await fire('serialport:write', 'G20\n', {});
+        await reply('error:9');
+        await start('Status');
+        assert.equal(feeder.lines()[0], 'G20 G94 G90 G49');
+        await feeder.through(feeder.total());
+        await reply(IDLE_REPORT);
+
+        await start('Go to tool change');
+        await feeder.through(3);
+        await w.getByRole('button', { name: 'Stop', exact: true }).click();
+        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20' }));
+        await fire('serialport:write', 'G20\n', {});
+        await reply('ok');
+        await start('Status');
+        assert.equal(feeder.lines()[0], 'G94 G90 G49');
         await feeder.through(feeder.total());
         await reply(IDLE_REPORT);
 
@@ -1310,7 +1338,6 @@ test('embedded in CNCjs, active WCS G55 works, unsupported G59.3 blocks offset w
         await feeder.through(3);
         await w.getByRole('button', { name: 'Stop', exact: true }).click();
         await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G21' }));
-        await fire('workflow:state', 'idle');
         await fire('workflow:state', 'running');
         await fire('workflow:state', 'idle');
         await start('Status');

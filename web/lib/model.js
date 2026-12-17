@@ -143,7 +143,7 @@ export const saveSession = (storage, port, session) => {
             port,
             setterCheck: session.setterCheck,
             setterToken: session.setterToken ?? null,
-            restoreUnits: session.restoreUnits === 'aborted' ? 'aborted' : 'none',
+            restoreUnits: session.restoreUnits && session.restoreUnits !== 'none' ? 'aborted' : 'none',
             m6: session.m6,
             tcResult: session.tcResult,
         }));
