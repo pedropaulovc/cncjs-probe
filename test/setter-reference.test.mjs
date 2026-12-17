@@ -15,6 +15,7 @@ import {
     canResume,
     emptyReference,
     initialM6,
+    isManualG20,
     m6After,
     m6PauseOf,
     parseDebugValue,
@@ -211,6 +212,15 @@ test('statusReportState reads raw Grbl status lines including Home', () => {
     assert.equal(statusReportState('<Home|MPos:0,0,0>'), 'Home');
     assert.equal(statusReportState('<Idle,MPos:0,0,0>'), 'Idle');
     assert.equal(statusReportState('ok'), null);
+});
+
+test('isManualG20 matches modal G20 lines and ignores jogs, $ commands, comments and G21', () => {
+    for (const line of ['G20', 'g20', 'G020', 'G90G20', 'N10G20', 'G20 (was G21)', 'G20 ; G21']) {
+        assert.equal(isManualG20(line), true, line);
+    }
+    for (const line of ['$J=G91 G20 X1 F100', '$N0=G20', '(G20)', '; G20', 'G0 X0 (G20)', 'G20 G21', 'G20.1', 'G21', '']) {
+        assert.equal(isManualG20(line), false, line);
+    }
 });
 
 test('each $# reply counts as a new reading', () => {

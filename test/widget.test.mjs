@@ -683,7 +683,7 @@ const OFFSETS = ['[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]',
 
 test('embedded in CNCjs, Tool change reads $# by itself once, and again after a Zero routine', async () => {
     const page = await toolChangeSetup({ offsets: OFFSETS });
-    const { ctx, w, fire, errors, button } = page;
+    const { ctx, w, errors, button, feeder, reply } = page;
     try {
         assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'ok');
         assert.equal(await w.locator('#tc-workz').innerText(), '-180.594');
@@ -699,16 +699,15 @@ test('embedded in CNCjs, Tool change reads $# by itself once, and again after a 
         await w.getByLabel('Connection test').uncheck();
         await w.getByRole('button', { name: 'Probe', exact: true }).click();
         await w.getByRole('button', { name: 'Start probe' }).click();
+        await feeder.take();
         // switching before CNCjs reports the routine busy queues nothing behind it
         await w.getByRole('button', { name: 'Tool change', exact: true }).click();
         assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'unknown');
         assert.equal((await sentBlocks(page)).length, 2);
-        await fire('feeder:status', { hold: false, holdReason: null, queue: 0, pending: true, changed: true });
-        await fire('controller:state', 'Grbl', grblState({ activeState: 'Run' }));
-        await fire('controller:state', 'Grbl', grblState());
+        await feeder.through(feeder.total());
         assert.equal((await sentBlocks(page)).length, 2);
-        // read once the routine is acked and the machine is Idle
-        await fire('serialport:read', 'ok');
+        // read once the routine is acked and an Idle report confirms it finished
+        await reply(IDLE_REPORT);
         assert.deepEqual((await sentBlocks(page)).at(-1), ['$#']);
         // while that block is followed nothing else can start
         assert.equal(await button('Status').isDisabled(), true);
@@ -1307,12 +1306,14 @@ test('embedded in CNCjs, active WCS G55 works, unsupported G59.3 blocks offset w
         await reply(IDLE_REPORT);
 
         // manual G20 from CNCjs console clears restoreUnits once acked (even if parserstate stayed stale at G20),
-        // while a rejected G20 (error:9) keeps it armed
+        // while non-modal $J= jogs, comments, and rejected G20 (error:9) keep it armed
         await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20' }));
         await start('Go to tool change');
         await feeder.through(3);
         await w.getByRole('button', { name: 'Stop', exact: true }).click();
         await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20' }));
+        await fire('serialport:write', '$J=G91 G20 X1 F100\n', {});
+        await reply('ok');
         await fire('serialport:write', 'G20\n', {});
         await reply('error:9');
         await start('Status');
@@ -1326,6 +1327,34 @@ test('embedded in CNCjs, active WCS G55 works, unsupported G59.3 blocks offset w
         await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20' }));
         await fire('serialport:write', 'G20\n', {});
         await reply('ok');
+        await start('Status');
+        assert.equal(feeder.lines()[0], 'G94 G90 G49');
+        await feeder.through(feeder.total());
+        await reply(IDLE_REPORT);
+
+        // Zero routine tracked via BLOCK_MARKER: aborting on error warns and arms G20 restore; clean retry clears it
+        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55', units: 'G20' }));
+        await w.getByRole('button', { name: 'Zero', exact: true }).click();
+        await w.getByLabel('Connection test').uncheck();
+        await w.getByRole('button', { name: 'Probe', exact: true }).click();
+        await w.getByRole('button', { name: 'Start probe' }).click();
+        await feeder.take();
+        await feeder.through(2);
+        await feeder.step({ replies: ['error:9'], ack: false });
+        assert.match(await message(), /Zero probe did not finish.*Modal units were switched to G21/);
+        // retrying Zero sends G20 directly and clears restoreUnits on clean completion
+        await w.getByRole('button', { name: 'Probe', exact: true }).click();
+        await w.getByRole('button', { name: 'Start probe' }).click();
+        await feeder.take();
+        assert.equal(feeder.lines().at(-1), 'G20');
+        await feeder.through(feeder.total());
+        await reply(IDLE_REPORT);
+        await w.getByRole('button', { name: 'Tool change', exact: true }).click();
+        // auto $# runs after Zero finished
+        await feeder.take();
+        assert.deepEqual(feeder.lines(), ['$#']);
+        await feeder.step({ replies: ['[G55:0.000,0.000,-110.000]', '[G59.3:-110.000,2.000,-30.644]'] });
+        await reply(IDLE_REPORT);
         await start('Status');
         assert.equal(feeder.lines()[0], 'G94 G90 G49');
         await feeder.through(feeder.total());

@@ -117,6 +117,19 @@ export const parseDebugValue = (line) => {
     return Number.isFinite(value) ? value : null;
 };
 
+// True when a manually sent G-code line sets modal G20 (inches), ignoring Grbl/FluidNC
+// `$` commands (such as non-modal `$J=G91 G20` jogs or `$N0=G20`), comments `(...)`/`;...`,
+// and lines that also contain G21.
+export const isManualG20 = (line) => {
+    const cleaned = String(line ?? '')
+        .replace(/;.*$/g, '')
+        .replace(/\([^)]*\)/g, '')
+        .trim();
+    if (!cleaned || cleaned.startsWith('$')) return false;
+    if (/(^|[^A-Z])G0*21(?![0-9.])/i.test(cleaned)) return false;
+    return /(^|[^A-Z])G0*20(?![0-9.])/i.test(cleaned);
+};
+
 // The blocks each action sends. restoreUnits: 'none' | 'G20' (when an earlier
 // aborted block left a G20 machine in G21, restore G20 directly). -> { blocks } or { reason }.
 export const toolChangeBlocks = (tc, zTravel = DEFAULT_Z_TRAVEL, { restoreUnits = 'none' } = {}) => {
