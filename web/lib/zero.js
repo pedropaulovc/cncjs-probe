@@ -6,10 +6,11 @@
 // past the trigger by its overtravel (0.106 mm after an F100 search on the
 // user's FluidNC 4.1.1). Z, G59.3 and the TLO are never touched.
 //
-// Everything is machine mm in G54, as in Tool change: a block sets G21 G94 G54,
-// moves in G91, sets G54 (P1) in G90 and ends in G90 G0, which also clears the
-// G38.2 motion mode; the machine stays in G21. The [#…] expressions are the
-// controller's (FluidNC 4.x); CNCjs passes them through unchanged.
+// Everything runs in machine mm in the active work coordinate system (G54-G59),
+// as in Tool change: a block saves the controller's unit mode (#<_metric>), sets
+// G21 G94, moves in G91, sets the active WCS (G10 L2 P0) in G90, clears the
+// G38.2 motion mode with G90 G0, and restores G20 or G21. The [#…] expressions
+// are the controller's (FluidNC 4.x); CNCjs passes them through unchanged.
 
 // Lengths in mm, feeds in mm/min. effectiveTipDiameter is what the ball acts as
 // once the stylus bends to trigger: 2.903 for the user's WP-500 (a φ3.007
@@ -80,23 +81,32 @@ const axisProbe = (axis, dir, probe) => {
         `G91 G0 ${axis}${back}`,
         `G91 G38.2 ${axis}${n(dir * (probe.retractionDistance + 1))} F${n(probe.probeFeedrate)}`,
         'G90',
-        `G10 L2 P1 ${axis}[${LATCHED[axis]} ${dir > 0 ? '+' : '-'} ${radius}]`,
+        `G10 L2 P0 ${axis}[${LATCHED[axis]} ${dir > 0 ? '+' : '-'} ${radius}]`,
         `G91 G0 ${axis}${back}`,
     ];
 };
 
 // The lines the Probe button sends for `command` (a ZERO_COMMANDS entry) from
-// probe.direction's corner. -> { lines } or { reason }.
-export const zeroBlock = (probe, { axes }) => {
+// probe.direction's corner. restoreUnits: 'none' | 'G20' (when an earlier
+// aborted block left a G20 machine in G21, restore G20 unconditionally instead
+// of re-saving the stuck G21). -> { lines } or { reason }.
+export const zeroBlock = (probe, { axes }, { restoreUnits = 'none' } = {}) => {
     const problems = Object.entries(zeroProblems(probe));
     if (problems.length) {
         const [key, message] = problems[0];
         return { reason: `Zero setting ${ZERO_LABELS[key]}: ${message}` };
     }
     const [dx, dy] = probeDirections(Number(probe.direction));
-    const lines = ['G21 G94 G54'];
+    const firstDir = axes[0] === 'X' ? dx : dy;
+    const lines = restoreUnits === 'G20' ? ['G21 G94'] : ['#<_probe_metric>=#<_metric>', 'G21 G94'];
+    // interlock: ALARM 5 if active WCS is outside G54-G59 (e.g. G59.3, where the setter reference lives)
+    lines.push(
+        'o100 if [[#5220 LT 1] OR [#5220 GT 6]]',
+        `G91 G38.2 ${axes[0]}${n(-firstDir * 0.1)} F10`,
+        'o100 endif',
+    );
     if (axes.length === 1) {
-        lines.push(...axisProbe(axes[0], axes[0] === 'X' ? dx : dy, probe));
+        lines.push(...axisProbe(axes[0], firstDir, probe));
     } else {
         // X from beside the corner, then around it for Y
         const adjust = probe.xyRetract3D + probe.retractionDistance + probe.effectiveTipDiameter / 2;
@@ -109,6 +119,6 @@ export const zeroBlock = (probe, { axes }) => {
             ...axisProbe('Y', dy, probe),
         );
     }
-    lines.push('G90 G0');
+    lines.push('G90 G0', restoreUnits === 'G20' ? 'G20' : 'G[20 + #<_probe_metric>]');
     return { lines };
 };

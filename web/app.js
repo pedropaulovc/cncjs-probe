@@ -5,7 +5,9 @@
 // GNU General Public License v3.0; see LICENSE.
 import { canClick } from './lib/probe-options.js';
 import {
+    loadSession,
     loadSettings,
+    saveSession,
     saveSettings,
     selectedCommand,
     zeroRoutine,
@@ -26,17 +28,24 @@ import {
     M6_PAUSED,
     REFERENCE_UNKNOWN,
     TOOL_CHANGE_LABELS,
+    VERIFY_SETTER_AND_READ,
+    WCS_NAMES,
     blockAfter,
     canResume,
     emptyReference,
     initialM6,
+    isManualG20,
     m6Active,
     m6After,
     m6PauseOf,
+    parseDebugValue,
     referenceAfter,
     referenceState,
+    referenceWcs,
     sentBlock,
+    setterMarkerAssign,
     setterSearchLine,
+    statusReportState,
     tapGateLine,
     tapGateSeconds,
     toolChangeBlocks,
@@ -71,6 +80,7 @@ const NO_MACHINE = {
     feeder: 'idle', // 'idle' | 'busy'
     feederQueue: 0, // lines still queued at the last feeder:status
     sender: null, // CNCjs's sender:status: a program's progress and hold reason
+    modalWcs: undefined,
     modalUnits: undefined,
     // null until CNCjs reports the controller's settings ($13 says what units $# is in)
     settings: null,
@@ -88,9 +98,11 @@ let link = null;
 // or the other one), tcWait the tap gate's wait as sent; tcDone the last block
 // that finished; tcSent what the reference said when it was sent; tcResult the
 // last measurement; reference the controller's last $#; m6 a program held at M6;
-// autoRead 'due' | 'done' | 'after-routine' | 'routine-running'
-// (readOffsetsIfDue); setterCheck 'unverified' | 'passed' | 'failed', the setter
-// lock (SETTER_FIRST), kept for this page only. restingReports: for each input,
+// autoRead 'due' | 'done' (readOffsetsIfDue); setterCheck 'unverified' | 'passed' | 'failed',
+// the setter lock (SETTER_FIRST), persisted per port with a volatile FluidNC marker token
+// (#<_cncjs_setter_ok>) verified on reload/reconnect and cleared on controller
+// reset, homing, or a failed test / aborted setter search. restoreUnits 'none' |
+// 'in-flight' | 'aborted' | 'confirming-g20' tracks a G20 machine switched to G21. restingReports: for each input,
 // the status reports in a row that showed it touched at rest (followRestingTouch).
 // toolPolicy: CNCjs's Tool Change Policy as last read back (checkToolPolicy),
 // state 'unread' | 'read' | 'unreadable'; policyMessage: what the last check said.
@@ -107,12 +119,17 @@ const ui = {
     tcGate: 'none',
     tcWait: null,
     tcDone: 'none',
-    tcSent: { reads: 0, g54z: null },
+    tcSent: { reads: 0, wcs: 'G54', workZ: null },
+    tcSetterReply: null,
     tcResult: null,
     reference: emptyReference(),
     m6: initialM6(),
     autoRead: 'due',
     setterCheck: 'unverified',
+    // 'none' | 'stored' (persisted across reload/reconnect, awaiting controller marker readback) | 'live' (verified on this connection)
+    setterSource: 'none',
+    setterToken: null,
+    restoreUnits: 'none',
     restingReports: NO_REST,
     toolPolicy: { state: 'unread', value: null },
     policyMessage: null,
@@ -279,7 +296,13 @@ const statusText = () => {
     if (machine.link === 'connecting') return `Connecting to CNCjs for ${machine.port}…`;
     if (machine.link !== 'joined') return machine.linkMessage;
     if (machine.portState !== 'open') return `${machine.port} is closed.`;
-    const parts = [machine.port, machine.type ?? 'unknown controller', machine.activeState ?? 'no status yet', machine.modalUnits ?? 'units unknown'];
+    const parts = [
+        machine.port,
+        machine.type ?? 'unknown controller',
+        machine.activeState ?? 'no status yet',
+        ...(machine.modalWcs ? [machine.modalWcs] : []),
+        machine.modalUnits ?? 'units unknown',
+    ];
     if (machine.feeder === 'busy') parts.push('probing');
     return parts.join(' · ');
 };
@@ -309,7 +332,7 @@ function renderRunPanel(command) {
     setText($('run-title'), `Probe - ${command.id}`);
     setProp($('direction-warning'), 'hidden', direction === 0);
     setText($('direction-warning'), `Warning - Probing ${DIRECTION_LABELS[direction] ?? 'Unknown'} corner. Verify this is correct before starting.`);
-    setProp($('probe-start'), 'disabled', ui.connectivity !== 'confirmed' || !clickable());
+    setProp($('probe-start'), 'disabled', ui.connectivity !== 'confirmed' || !clickable() || unsupportedWcs());
     setProp($('circuit-wait'), 'hidden', ui.connectivity === 'confirmed');
 }
 
@@ -360,13 +383,28 @@ const TC_ACTIONS = {
     check: { label: 'Setter check', duringM6: true, setter: true },
     status: { label: 'Status', duringM6: true },
     read: { label: 'Reading the offsets ($#)', duringM6: true },
+    zero: { label: 'Zero probe', duringM6: false },
 };
 
 // The setter lock: a setter that never triggers would let a setter search drive
 // the tool into it at the search feed, so the blocks that search for it stay off
-// until a Setter press test passed in this page.
+// until a Setter press test passed (and is confirmed on reconnect).
 const SETTER_FIRST = 'Run the Setter press test first';
-const SETTER_TEXT = { unverified: 'not verified', passed: 'passed', failed: 'failed' };
+const SETTER_VERIFYING = 'Verifying setter state with the controller…';
+const SETTER_TEXT = { unverified: 'not verified', verifying: 'verifying…', passed: 'passed', failed: 'failed' };
+const OFFSET_TC_ACTIONS = ['zeroReference', 'reference', 'measure'];
+const unsupportedWcs = () => Boolean(machine.modalWcs) && !WCS_NAMES.includes(machine.modalWcs);
+const unsupportedWcsNote = () => `Active WCS is ${machine.modalWcs}; switch to G54–G59 (G59.3 stores the setter reference).`;
+const setterDisplayState = () => (ui.setterCheck === 'passed' && ui.setterSource === 'stored' ? 'verifying' : ui.setterCheck);
+const m6Confirmed = () => m6Active(ui.m6) && machine.sender !== null;
+const unitsPendingRestore = () => ['aborted', 'confirming-g20'].includes(ui.restoreUnits);
+const restoreOption = () => (unitsPendingRestore() ? 'G20' : 'none');
+
+function clearSetter(state = 'unverified') {
+    ui.setterCheck = state;
+    ui.setterSource = 'none';
+    ui.setterToken = null;
+}
 // the buttons' own help, put back once the lock lifts
 for (const b of document.querySelectorAll('[data-tc]')) b.dataset.help = b.title;
 // $# alone is safe through the feeder ($G is not: CNCjs hides its ok)
@@ -404,14 +442,16 @@ const tcPrompt = () => {
 // Status reports re-render several times a second: compute the blocks, their
 // checks and the preview once per settings change. Settings are replaced, never
 // changed in place.
-let tcMemo = { toolChange: null, zTravel: null, problems: {}, routine: null, preview: '' };
+let tcMemo = { toolChange: null, zTravel: null, restoreUnits: null, problems: {}, routine: null, preview: '' };
 const toolChangeMemo = () => {
     const z = zTravel();
-    if (tcMemo.toolChange !== settings.toolChange || tcMemo.zTravel !== z) {
-        const routine = toolChangeBlocks(settings.toolChange, z);
+    const restoreUnits = restoreOption();
+    if (tcMemo.toolChange !== settings.toolChange || tcMemo.zTravel !== z || tcMemo.restoreUnits !== restoreUnits) {
+        const routine = toolChangeBlocks(settings.toolChange, z, { restoreUnits });
         tcMemo = {
             toolChange: settings.toolChange,
             zTravel: z,
+            restoreUnits,
             problems: toolChangeProblems(settings.toolChange, z),
             routine,
             // the buttons' blocks; the widget's own $# read is not one
@@ -426,13 +466,15 @@ const toolChangeMemo = () => {
 const toolChangeRoutine = () => toolChangeMemo().routine;
 
 // The same for Zero, per probe settings and routine.
-let zMemo = { probe: null, command: null, problems: {}, routine: null, preview: '', image: '' };
+let zMemo = { probe: null, command: null, restoreUnits: null, problems: {}, routine: null, preview: '', image: '' };
 const zeroMemo = () => {
-    if (zMemo.probe !== settings.probe || zMemo.command !== settings.command) {
-        const routine = zeroRoutine(settings);
+    const restoreUnits = restoreOption();
+    if (zMemo.probe !== settings.probe || zMemo.command !== settings.command || zMemo.restoreUnits !== restoreUnits) {
+        const routine = zeroRoutine(settings, { restoreUnits });
         zMemo = {
             probe: settings.probe,
             command: settings.command,
+            restoreUnits,
             problems: zeroProblems(settings.probe),
             routine,
             preview: routine.lines ? routine.lines.join('\n') : '',
@@ -444,40 +486,61 @@ const zeroMemo = () => {
 
 const tcEnabled = (id, routine) => {
     if (routine.reason || !clickable()) return false;
-    if (TC_ACTIONS[id].setter && ui.setterCheck !== 'passed') return false;
+    if (OFFSET_TC_ACTIONS.includes(id) && unsupportedWcs()) return false;
+    if (TC_ACTIONS[id].setter && setterDisplayState() !== 'passed') return false;
     if (machine.workflowState !== 'paused') return true;
-    return m6Active(ui.m6) && TC_ACTIONS[id].duringM6;
+    return m6Confirmed() && TC_ACTIONS[id].duringM6;
 };
 
-const REFERENCE_TEXT = {
-    ok: ['OK', 'G59.3 X matches G54 Z: Measure tool can carry work Z0 over to the next tool.'],
-    stale: ['Stale', 'Work Z0 changed after the reference (G59.3 X is not G54 Z), so Measure tool would stop with ALARM 5. Run Setter reference with the tool that set Z0, or Z zero + setter reference.'],
-    missing: ['Missing', 'No reference is stored (G59.3 Y is not 1). Run Z zero + setter reference, or set work Z0 and run Setter reference with that tool.'],
-    unknown: ['Unknown', 'Not read yet: run Status.'],
+// Active WCS from CNCjs's parserstate (including unsupported G59.1-G59.3), falling back to stored reference WCS or G54.
+const displayWcs = () => machine.modalWcs ?? referenceWcs(ui.reference) ?? 'G54';
+
+const REFERENCE_LABELS = {
+    ok: 'OK',
+    stale: 'Stale',
+    'wrong-wcs': 'Wrong WCS',
+    missing: 'Missing',
+    unknown: 'Unknown',
+};
+const referenceLabel = (state) => REFERENCE_LABELS[state] ?? state;
+
+const referenceText = (state, wcs, storedWcs) => {
+    if (state === 'ok') return [REFERENCE_LABELS.ok, `G59.3 X matches ${wcs} Z: Measure tool can carry work Z0 over to the next tool.`];
+    if (state === 'stale') return [REFERENCE_LABELS.stale, `Work Z0 changed after the reference (G59.3 X is not ${wcs} Z), so Measure tool would stop with ALARM 5. Run Setter reference with the tool that set Z0, or Z zero + setter reference.`];
+    if (state === 'wrong-wcs' && !WCS_NAMES.includes(wcs)) return [REFERENCE_LABELS['wrong-wcs'], `${unsupportedWcsNote()} Measure tool would stop with ALARM 5.`];
+    if (state === 'wrong-wcs') return [REFERENCE_LABELS['wrong-wcs'], `Reference was stored for ${storedWcs}, but the active WCS is ${wcs}, so Measure tool would stop with ALARM 5. Switch to ${storedWcs}, or run Setter reference or Z zero + setter reference in ${wcs}.`];
+    if (state === 'missing') return [REFERENCE_LABELS.missing, 'No reference is stored (G59.3 Y is not 1-6). Run Z zero + setter reference, or set work Z0 and run Setter reference with that tool.'];
+    return [REFERENCE_LABELS.unknown, 'Not read yet: run Status.'];
 };
 const mmText = (value) => (Number.isFinite(value) ? value.toFixed(3) : '—');
 
 function renderReference() {
-    const { g54, g593, tlo } = ui.reference;
-    const state = referenceState(ui.reference);
+    const { wcs: offsets, g593, tlo } = ui.reference;
+    const wcs = displayWcs();
+    const storedWcs = referenceWcs(ui.reference);
+    const state = referenceState(ui.reference, machine.modalWcs);
+    const [label, note] = referenceText(state, wcs, storedWcs);
     setData($('tc-reference'), 'state', state);
-    setText($('tc-g54z'), mmText(g54?.[2]));
+    setText($('tc-workz-label'), `Work Z0 (${wcs} Z)`);
+    setText($('tc-workz'), mmText(offsets[wcs]?.[2]));
     setText($('tc-r'), mmText(g593?.[2]));
     // Grbl reports [TLO:z]; FluidNC one value per axis, Z third
     setText($('tc-tlo'), mmText(tlo?.length === 1 ? tlo[0] : tlo?.[2]));
-    setText($('tc-state'), REFERENCE_TEXT[state][0]);
-    setText($('tc-state-note'), REFERENCE_TEXT[state][1]);
+    setText($('tc-state'), label);
+    setText($('tc-state-note'), note);
     const result = ui.tcResult;
     setProp($('tc-result'), 'hidden', !result);
     if (!result) return;
+    setText($('tc-before-label'), `Previous ${result.wcs} Z`);
+    setText($('tc-after-label'), `New ${result.wcs} Z`);
     setText($('tc-before'), mmText(result.before));
     setText($('tc-after'), mmText(result.after));
-    setText($('tc-diff'), lengthChange(result.before, result.after));
+    setText($('tc-diff'), lengthChange(result.before, result.after, result.wcs));
 }
 
-// A longer tool touches the setter higher, so G54 Z rises by the difference.
-const lengthChange = (before, after) => {
-    if (!Number.isFinite(before)) return 'No G54 Z was read before Measure, so there is nothing to compare: run Status first next time.';
+// A longer tool touches the setter higher, so work Z rises by the difference.
+const lengthChange = (before, after, wcs) => {
+    if (!Number.isFinite(before)) return `No ${wcs} Z was read before Measure, so there is nothing to compare: run Status first next time.`;
     if (!Number.isFinite(after)) return '';
     const delta = Number((after - before).toFixed(3));
     if (delta === 0) return 'The new tool is the same length as the previous one.';
@@ -513,26 +576,42 @@ const policyM6Note = () => {
 
 function renderToolChange() {
     const routine = toolChangeRoutine();
-    const setterLocked = ui.setterCheck !== 'passed';
+    const setterState = setterDisplayState();
+    const setterLocked = setterState !== 'passed';
+    const wcsBlocked = unsupportedWcs();
+    const lockTitle = setterState === 'verifying' ? SETTER_VERIFYING : SETTER_FIRST;
     for (const b of document.querySelectorAll('[data-tc]')) {
-        setProp(b, 'disabled', !tcEnabled(b.dataset.tc, routine));
-        setProp(b, 'title', setterLocked && TC_ACTIONS[b.dataset.tc].setter ? SETTER_FIRST : b.dataset.help);
+        const id = b.dataset.tc;
+        setProp(b, 'disabled', !tcEnabled(id, routine));
+        let title = b.dataset.help;
+        if (OFFSET_TC_ACTIONS.includes(id) && wcsBlocked) title = unsupportedWcsNote();
+        else if (setterLocked && TC_ACTIONS[id].setter) title = lockTitle;
+        setProp(b, 'title', title);
     }
     setProp($('tc-lock'), 'hidden', !setterLocked);
-    setData($('tc-setter-check'), 'state', ui.setterCheck);
-    setText($('tc-setter-check'), `Setter: ${SETTER_TEXT[ui.setterCheck]}`);
-    const active = m6Active(ui.m6);
-    const reference = referenceState(ui.reference);
+    setText($('tc-lock'), setterState === 'verifying'
+        ? SETTER_VERIFYING
+        : 'Run the Setter press test first: the buttons that search for the setter stay off until it passes (kept until the controller resets, re-homes, or fails a setter search).');
+    setData($('tc-setter-check'), 'state', setterState);
+    setText($('tc-setter-check'), `Setter: ${SETTER_TEXT[setterState]}`);
+    const active = m6Confirmed();
+    const reference = referenceState(ui.reference, machine.modalWcs);
+    const unitsBlocked = unitsPendingRestore();
     setProp($('tc-m6'), 'hidden', !active);
     // the M6 panel carries its own Go and Measure
     setProp($('tc-change'), 'hidden', active);
     if (active) {
         const msg = ui.m6.pause?.msg;
         setText($('tc-m6-title'), msg ? `Program paused at M6 (${msg})` : 'Program paused at M6');
-        const resumeNote = ui.m6.state === M6_MEASURED && !canResume(ui.m6, reference) ? ` The reference reads ${reference}: Resume program stays locked.` : '';
-        setText($('tc-m6-note'), policyM6Note() || `${M6_NOTES[ui.m6.state]}${resumeNote}`);
+        const resumeNote = ui.m6.state === M6_MEASURED && !canResume(ui.m6, reference)
+            ? ` The reference reads ${referenceLabel(reference)}: Resume program stays locked.`
+            : '';
+        const unitsNote = unitsBlocked
+            ? ' Modal units are G21 after an aborted block: run Status or send G20 to restore inches before resuming.'
+            : '';
+        setText($('tc-m6-note'), policyM6Note() || `${M6_NOTES[ui.m6.state]}${resumeNote}${unitsNote}`);
     }
-    setProp($('tc-resume'), 'disabled', !canResume(ui.m6, reference) || !policyPinned() || !clickable());
+    setProp($('tc-resume'), 'disabled', !active || !canResume(ui.m6, reference) || !policyPinned() || unitsBlocked || !clickable());
 
     const prompt = tcPrompt();
     setProp($('tc-prompt'), 'hidden', !prompt);
@@ -541,11 +620,12 @@ function renderToolChange() {
 
     renderReference();
     let note = routine.reason ?? '';
+    if (!note && wcsBlocked) note = unsupportedWcsNote();
     if (!note && machine.workflowState === 'paused' && !active) note = `The program is paused, but not at an M6: resume or stop it in CNCjs first. ${policyWrongNote()}`.trim();
     if (!note && active) note = 'Z zero and Setter reference are off while a program is paused.';
     setText($('tc-note'), note);
 
-    setText($('code-note'), routine.reason ?? 'Each button sends its block as shown, in machine mm. The controller evaluates the [#…] parameters and the o100 interlock; CNCjs passes them through.');
+    setText($('code-note'), routine.reason ?? 'Each button sends its block as shown, running in machine mm (G21) on the active WCS and restoring G20/G21 afterwards. The controller evaluates the [#…] parameters and the o100 interlock; CNCjs passes them through.');
     setText($('gcode'), toolChangeMemo().preview);
 }
 
@@ -554,13 +634,14 @@ function renderZero() {
     for (const b of document.querySelectorAll('[data-command]')) setPressed(b, b.dataset.command === command.id);
     for (const b of document.querySelectorAll('[data-direction]')) setPressed(b, Number(b.dataset.direction) === Number(settings.probe.direction));
     const zero = zeroMemo();
+    const wcsBlocked = unsupportedWcs();
     setProp($('probe-image'), 'src', zero.image);
     setProp($('connectivity-test'), 'checked', Boolean(settings.probe.connectivityTest));
 
-    setProp($('probe-open'), 'disabled', !clickable() || Boolean(zero.routine.reason));
+    setProp($('probe-open'), 'disabled', !clickable() || Boolean(zero.routine.reason) || wcsBlocked);
     renderRunPanel(command);
 
-    setText($('code-note'), zero.routine.reason ?? 'Sent to CNCjs when you start the probe, in machine mm and G54. The controller (FluidNC 4.x) evaluates the [#…] parameters: work X/Y go into G54 from the latched trigger; CNCjs passes them through.');
+    setText($('code-note'), zero.routine.reason ?? (wcsBlocked ? unsupportedWcsNote() : 'Sent to CNCjs when you start the probe, running in machine mm (G21) on the active WCS and restoring G20/G21 afterwards. The controller (FluidNC 4.x) evaluates the [#…] parameters: work X/Y go into the active WCS from the latched trigger; CNCjs passes them through.'));
     setText($('gcode'), zero.preview);
 }
 
@@ -576,7 +657,32 @@ function renderPolicy() {
     setText($('tc-policy'), `M6 policy: ${policyText()}`);
 }
 
+let lastSession = { port: null, setterCheck: null, setterToken: null, restoreUnits: null, m6: null, tcResult: null };
+function syncSession() {
+    if (!machine.port) return;
+    // persist 'in-flight' as 'aborted' so a mid-block reload keeps G20 recovery armed
+    const persistedRestore = ui.restoreUnits === 'none' ? 'none' : 'aborted';
+    if (
+        lastSession.port === machine.port
+        && lastSession.setterCheck === ui.setterCheck
+        && lastSession.setterToken === ui.setterToken
+        && lastSession.restoreUnits === persistedRestore
+        && lastSession.m6 === ui.m6
+        && lastSession.tcResult === ui.tcResult
+    ) return;
+    lastSession = {
+        port: machine.port,
+        setterCheck: ui.setterCheck,
+        setterToken: ui.setterToken,
+        restoreUnits: persistedRestore,
+        m6: ui.m6,
+        tcResult: ui.tcResult,
+    };
+    saveSession(storage, machine.port, lastSession);
+}
+
 function render() {
+    syncSession();
     setText($('status'), statusText());
     for (const b of document.querySelectorAll('[data-mode]')) setPressed(b, b.dataset.mode === settings.mode);
     renderTouch($('touch'), $('touch-text'));
@@ -650,11 +756,14 @@ $('probe-cancel').addEventListener('click', () => {
 });
 $('probe-start').addEventListener('click', () => {
     const { lines } = zeroMemo().routine;
-    if (!lines || ui.connectivity !== 'confirmed' || !clickable()) return;
+    if (!lines || ui.connectivity !== 'confirmed' || !clickable() || unsupportedWcs()) return;
     ui.run = 'closed';
-    const sent = send(lines);
-    // the routine moves the head and sets work X/Y with G10 L2
-    if (sent) zeroRoutineSent();
+    const sent = startBlock('zero', lines);
+    // the routine moves the head, switches to G21, and sets active WCS X/Y with G10 L2 P0
+    if (sent) {
+        if (!unitsPendingRestore() && machine.modalUnits === 'G20') ui.restoreUnits = 'in-flight';
+        zeroRoutineSent();
+    }
     say(sent ? 'Initiated probing cycle' : 'Not sent: CNCjs is not connected.', 'info');
     render();
 });
@@ -673,16 +782,12 @@ $('stop').addEventListener('click', () => {
 });
 
 // A Zero routine moved the head, so a parked head or an M6 measurement no longer
-// stands; it also changes work offsets, so the last $# no longer says what G54 holds.
+// stands; it also changes work offsets, so the last $# no longer says what the WCS holds.
 function zeroRoutineSent() {
     ui.tcDone = 'none';
     ui.m6 = m6After(ui.m6, { type: 'interrupted' });
     ui.reference = emptyReference();
     ui.tcResult = null;
-    // read $# again once the routine has run: not queued behind it in the feeder
-    ui.autoRead = 'after-routine';
-    // the head moves: whatever read touched at rest before is not at rest now
-    ui.restingReports = NO_REST;
 }
 
 // CNCjs's feeder writes its last line and, on that line's ack, clears `pending`
@@ -707,6 +812,7 @@ const TC_AFTER = {
     alarm: 'Unlock if needed, then run Status before any jog, MDI line or other step.',
     error: 'Unlock if needed, then run Status before any jog, MDI line or other step.',
     disconnect: 'Check where the machine is and what the console says, then run Status before any other step.',
+    homing: 'Wait for homing to finish, then run the Setter press test.',
 };
 
 // No block is followed any more.
@@ -717,20 +823,31 @@ function clearToolChangeBlock() {
     ui.tcSearchLine = -1;
     ui.tcGateWindow = 'none';
     ui.tcGate = 'none';
+    ui.tcSetterReply = null;
 }
 
 // A tool change block that does not finish (Stop, alarm, error line, reset, port
 // closed, CNCjs connection lost) stored nothing the widget can trust. kind:
-// 'stop' | 'alarm' | 'error' | 'reset' | 'close' | 'disconnect'. Returns whether
-// a block was interrupted.
+// 'stop' | 'alarm' | 'error' | 'reset' | 'close' | 'disconnect' | 'homing'. Returns
+// whether a block was interrupted.
 function abortToolChangeStep(why, kind) {
     if (ui.tcAction === 'none') return false;
     const action = ui.tcAction;
     const searched = ui.tcSearchLine >= 0 && ui.tcBlock.written > ui.tcSearchLine;
     clearToolChangeBlock();
+    // on disconnect/close, reconnect re-arms autoRead; on controller error/alarm/stop, fail safe instead of retrying in a loop
+    if (action === 'read' && ui.setterCheck === 'passed' && ui.setterSource === 'stored' && !['disconnect', 'close'].includes(kind)) {
+        clearSetter('unverified');
+    }
+    if (action !== 'read' && action !== 'status' && kind !== 'reset' && ui.restoreUnits === 'in-flight') {
+        ui.restoreUnits = 'aborted';
+    }
     const hint = kind === 'alarm' ? TC_ALARM_HINTS[action]?.(settings.toolChange) : null;
     const setter = setterAfterAbort(action, kind, searched);
-    say([why, `${TC_ACTIONS[action].label} did not finish.`, hint, setter, TC_AFTER[kind]].filter(Boolean).join(' '), 'warning');
+    const units = action !== 'read' && action !== 'status' && kind !== 'reset' && unitsPendingRestore()
+        ? 'Modal units were switched to G21; run Status or send G20 to restore inches.'
+        : null;
+    say([why, `${TC_ACTIONS[action].label} did not finish.`, hint, setter, units, TC_AFTER[kind]].filter(Boolean).join(' '), 'warning');
     return true;
 }
 
@@ -740,23 +857,24 @@ function abortToolChangeStep(why, kind) {
 // Returns what to say about it, or null.
 function setterAfterAbort(action, kind, searched) {
     if (action === 'pressTest' && kind === 'alarm') {
-        ui.setterCheck = 'failed';
+        clearSetter('failed');
         return 'Setter: failed. The buttons that search for the setter stay off until a press test passes.';
     }
     if (action === 'pressTest') {
-        ui.setterCheck = 'unverified';
+        clearSetter('unverified');
         return 'Setter: not verified. Run the Setter press test again.';
     }
     if (!searched) return null;
-    ui.setterCheck = 'unverified';
+    clearSetter('unverified');
     return 'Setter: not verified any more. Run the Setter press test before the next setter search.';
 }
 
 // Stop, an alarm, a failed block, a reset or a lost connection: the head may not
-// be where Go left it, nor G54 what Measure set, whether or not a block was running.
+// be where Go left it, nor work Z what Measure set, whether or not a block was running.
 function interruptToolChange(why, kind) {
     ui.tcDone = 'none';
     ui.m6 = m6After(ui.m6, { type: 'interrupted' });
+    if (kind !== 'reset' && ui.restoreUnits === 'confirming-g20') ui.restoreUnits = 'aborted';
     return abortToolChangeStep(why, kind);
 }
 
@@ -822,27 +940,48 @@ function followToolChangeTouch(touch, fromReport) {
 function finishToolChangeStep() {
     const action = ui.tcAction;
     const gate = ui.tcGate;
+    const setterReply = ui.tcSetterReply;
     // a $# reply read after the block was sent
     const fresh = ui.reference.reads > ui.tcSent.reads;
-    const reference = fresh ? referenceState(ui.reference) : REFERENCE_UNKNOWN;
+    const reference = fresh ? referenceState(ui.reference, machine.modalWcs) : REFERENCE_UNKNOWN;
     clearToolChangeBlock();
-    // reading the offsets moves nothing
-    if (action === 'read') return;
+    // reading the offsets moves nothing; when verifying a stored setter check, require the exact controller token back
+    if (action === 'read') {
+        if (ui.setterCheck === 'passed' && ui.setterSource === 'stored') {
+            if (ui.setterToken !== null && setterReply === ui.setterToken) ui.setterSource = 'live';
+            else clearSetter('unverified');
+        }
+        return;
+    }
+    // every motion/probing block and Status finished cleanly, so G20 (if needed) was restored
+    ui.restoreUnits = 'none';
+    if (action === 'zero') {
+        // read $# again once the Zero routine has finished
+        ui.autoRead = 'due';
+        return;
+    }
     ui.tcDone = action;
     ui.m6 = m6After(ui.m6, { type: 'done', action, reference });
-    if (action === 'measure' && fresh) ui.tcResult = { before: ui.tcSent.g54z, after: ui.reference.g54?.[2] ?? null };
+    if (action === 'measure' && fresh) {
+        const wcs = displayWcs();
+        const before = wcs === ui.tcSent.wcs ? ui.tcSent.workZ : null;
+        ui.tcResult = { wcs, before, after: ui.reference.wcs[wcs]?.[2] ?? null };
+    }
     const unread = fresh ? '' : ' No $# reply was seen;';
-    const notOk = `${unread} the reference reads ${reference}: check the $# lines in the console.`;
+    const notOk = `${unread} the reference reads ${referenceLabel(reference)}: check the $# lines in the console.`;
     if (action === 'pressTest' && gate === 'touched') {
+        const token = Math.floor(100000 + Math.random() * 900000);
         ui.setterCheck = 'passed';
+        ui.setterSource = 'live';
+        ui.setterToken = send([setterMarkerAssign(token)]) ? token : null;
         say('Setter press test passed: the toolsetter stopped Z.', 'success');
     }
     if (action === 'pressTest' && gate === 'wrong') {
-        ui.setterCheck = 'failed';
+        clearSetter('failed');
         say('The 3D probe stopped Z, not the setter, so the setter is not proven. Run the press test again pressing only the setter plunger.', 'warning');
     }
     if (action === 'pressTest' && ['waiting', 'held'].includes(gate)) {
-        ui.setterCheck = 'unverified';
+        clearSetter('unverified');
         say('The press test ended without an alarm, but the widget did not see which input fired (it sees status about every 250 ms), so the setter is not verified. Run it again, holding the plunger until Z stops.', 'warning');
     }
     if (action === 'zeroReference') say(reference === 'ok' ? 'Work Z0 and setter reference stored.' : `Z zero + setter reference finished, but${notOk}`, reference === 'ok' ? 'success' : 'warning');
@@ -859,6 +998,8 @@ function startBlock(id, lines) {
     blocksSent += 1;
     const marker = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${blocksSent}`;
     if (!send(lines, { [BLOCK_MARKER]: marker })) return false;
+    // a new block supersedes any unacked manual G20 so the block's own ok cannot clear restoreUnits
+    if (ui.restoreUnits === 'confirming-g20') ui.restoreUnits = 'aborted';
     clearToolChangeBlock();
     ui.tcAction = id;
     ui.tcBlock = sentBlock(marker, lines.length);
@@ -869,7 +1010,8 @@ function startBlock(id, lines) {
         // what the prompt says is what was sent, whatever the settings say later
         ui.tcWait = tapGateSeconds(settings.toolChange);
     }
-    ui.tcSent = { reads: ui.reference.reads, g54z: ui.reference.g54?.[2] ?? null };
+    const wcs = displayWcs();
+    ui.tcSent = { reads: ui.reference.reads, wcs, workZ: ui.reference.wcs[wcs]?.[2] ?? null };
     ui.restingReports = NO_REST;
     return true;
 }
@@ -877,6 +1019,7 @@ function startBlock(id, lines) {
 const toolChangeStep = (id) => {
     const routine = toolChangeRoutine();
     if (!tcEnabled(id, routine) || !startBlock(id, routine.blocks[id])) return;
+    if (id !== 'status' && !unitsPendingRestore() && machine.modalUnits === 'G20') ui.restoreUnits = 'in-flight';
     ui.tcDone = 'none';
     // a new measurement, or a new work Z0 and reference: the last comparison is gone
     if (['measure', 'zeroReference', 'reference'].includes(id)) ui.tcResult = null;
@@ -889,22 +1032,21 @@ const toolChangeStep = (id) => {
 
 // In Tool change mode the Reference panel is filled in by reading $# once the
 // machine is Idle with no program running (or held at an M6), after joining a
-// port and after a Zero routine changed work offsets. It waits for the controller
-// settings, which say whether $# is in inches ($13). Returns whether it sent.
+// port and after a Zero routine changed work offsets. When a persisted passed
+// setter check needs verification, the block also reads FluidNC's volatile
+// #<_cncjs_setter_ok> marker. Returns whether it sent.
 function readOffsetsIfDue() {
-    // a Zero routine is read after once the machine was seen moving and is Idle again
-    if (ui.autoRead === 'after-routine' && machine.activeState && machine.activeState !== 'Idle') ui.autoRead = 'routine-running';
-    if (ui.autoRead === 'routine-running' && machine.activeState === 'Idle') ui.autoRead = 'due';
     if (settings.mode !== 'toolChange' || ui.autoRead !== 'due' || !machine.settings || !clickable()) return false;
     // CNCjs sends no workflow:state when a port is opened again: null is idle
-    if (![null, 'idle'].includes(machine.workflowState) && !m6Active(ui.m6)) return false;
-    if (!startBlock('read', READ_OFFSETS)) return false;
+    if (![null, 'idle'].includes(machine.workflowState) && !m6Confirmed()) return false;
+    const lines = ui.setterCheck === 'passed' && ui.setterSource === 'stored' ? VERIFY_SETTER_AND_READ : READ_OFFSETS;
+    if (!startBlock('read', lines)) return false;
     ui.autoRead = 'done';
     return true;
 }
 document.querySelectorAll('[data-tc]').forEach((b) => b.addEventListener('click', () => toolChangeStep(b.dataset.tc)));
 $('tc-resume').addEventListener('click', () => {
-    if (!link || !canResume(ui.m6, referenceState(ui.reference)) || !policyPinned() || !clickable()) return;
+    if (!link || !m6Confirmed() || !canResume(ui.m6, referenceState(ui.reference, machine.modalWcs)) || !policyPinned() || unitsPendingRestore() || !clickable()) return;
     // what CNCjs's own toolbar Resume sends
     link.command('gcode:resume');
     ui.m6 = m6After(ui.m6, { type: 'resume' });
@@ -964,54 +1106,90 @@ function onCncjs(name, ...args) {
         const [state, message] = args;
         machine = { ...machine, link: state, linkMessage: message };
         if (state !== 'joined') {
+            // drop stale connection/parser/sender state so reconnect waits for serialport:open + controller:state + sender:status
+            machine = {
+                ...machine,
+                portState: 'closed',
+                activeState: null,
+                touch: TOUCH_NONE,
+                feeder: 'idle',
+                feederQueue: 0,
+                sender: null,
+                modalWcs: undefined,
+                modalUnits: undefined,
+            };
             forgetToolPolicy();
-            // nothing the controller said while the socket was down was seen
-            ui.setterCheck = 'unverified';
+            if (ui.setterCheck === 'passed') {
+                ui.setterSource = 'stored';
+                ui.autoRead = 'due';
+            }
             ui.restingReports = NO_REST;
             // while the socket is down CNCjs's writes and acks for a block are lost
             if (ui.tcAction !== 'none') interruptToolChange('The connection to CNCjs was lost.', 'disconnect');
+            else if (ui.restoreUnits === 'confirming-g20') ui.restoreUnits = 'aborted';
         }
     }
     if (name === 'serialport:open') {
         machine = { ...machine, portState: 'open' };
         ui.autoRead = 'due';
-        ui.setterCheck = 'unverified';
+        // re-confirm a persisted passed setter via FluidNC's #<_cncjs_setter_ok> marker after reconnect/reopen
+        if (ui.setterCheck === 'passed') ui.setterSource = 'stored';
         ui.restingReports = NO_REST;
         // the port was opened again under a block: its acks went to the old connection
         if (ui.tcAction !== 'none') interruptToolChange('The port was opened again.', 'disconnect');
+        else if (ui.restoreUnits === 'confirming-g20') ui.restoreUnits = 'aborted';
         checkToolPolicy();
     }
     if (name === 'serialport:close') {
         forgetToolPolicy();
-        // nothing CNCjs or the controller said about the closed port stands
-        machine = { ...machine, portState: 'closed', activeState: null, touch: TOUCH_NONE, workflowState: null, sender: null, feeder: 'idle', feederQueue: 0 };
+        // nothing CNCjs or the controller said about the closed port stands;
+        // setterCheck stays persisted unless the controller resets, homes or fails marker check
+        machine = { ...machine, portState: 'closed', activeState: null, modalWcs: undefined, modalUnits: undefined, touch: TOUCH_NONE, workflowState: null, sender: null, feeder: 'idle', feederQueue: 0 };
+        if (ui.restoreUnits === 'confirming-g20') ui.restoreUnits = 'aborted';
         abortToolChangeStep('The port closed.', 'close');
+        if (ui.setterCheck === 'passed') ui.setterSource = 'stored';
         ui.m6 = m6After(ui.m6, { type: 'reset' });
         ui.reference = emptyReference();
         ui.tcDone = 'none';
         ui.tcResult = null;
-        ui.setterCheck = 'unverified';
         ui.restingReports = NO_REST;
     }
     if (name === 'controller:settings') machine = { ...machine, settings: args[1] ?? { settings: {} } };
     if (name === 'controller:state') {
         const [type, state] = args;
+        const prevUnits = machine.modalUnits;
         machine = {
             ...machine,
             type,
             activeState: state?.status?.activeState ?? null,
+            modalWcs: state?.parserstate?.modal?.wcs,
             modalUnits: state?.parserstate?.modal?.units,
             touch: touchFromPinState(state?.status?.pinState),
         };
         if (ui.run === 'open') ui.connectivity = connectivityAfter({ connectivityTest: settings.probe.connectivityTest, confirmed: ui.connectivity, touch: machine.touch });
         followToolChangeTouch(machine.touch);
+        // clear an aborted G20 restore on a genuine G21 -> G20 transition (e.g. sent from pendant)
+        if (unitsPendingRestore() && prevUnits === 'G21' && machine.modalUnits === 'G20') {
+            ui.restoreUnits = 'none';
+        }
     }
     if (name === 'controller:state' && machine.activeState === 'Alarm') interruptToolChange('The machine went into alarm.', 'alarm');
+    if (name === 'controller:state' && machine.activeState === 'Home') {
+        interruptToolChange('The machine is homing.', 'homing');
+        clearSetter('unverified');
+    }
     if (name === 'controller:state') {
         followToolChangeBlock({ type: 'state', activeState: machine.activeState });
         followRestingTouch();
     }
     if (name === 'serialport:write') {
+        const writtenLine = String(args[0] ?? '').trim();
+        // track manual G20 sent from CNCjs console/MDI to restore inches after an aborted block
+        if (ui.tcAction === 'none' && ui.restoreUnits === 'aborted' && isManualG20(writtenLine)) {
+            ui.restoreUnits = 'confirming-g20';
+            render();
+            return;
+        }
         // every line written to the controller; only the followed block's matter
         if (ui.tcAction === 'none' || !followToolChangeBlock({ type: 'write', context: args[1] })) return;
     }
@@ -1020,37 +1198,57 @@ function onCncjs(name, ...args) {
         // banner, acks and the status report a followed block asks for
         const line = String(args[0] ?? '').trim();
         const reference = referenceAfter(ui.reference, line, mmPerReportUnit());
+        const homed = statusReportState(line) === 'Home';
         // an alarm, whatever raised it, or a line of a followed block that failed
         const alarm = /^ALARM:/i.test(line);
         const failed = /^error:/i.test(line);
         const fault = alarm || (failed && ui.tcAction !== 'none');
         const reset = RESET_BANNER.test(line);
         const drained = feederDrainedBy(line);
-        if (reference === ui.reference && !fault && !reset && !drained && ui.tcAction === 'none') return;
+        const manualG20Ack = ui.tcAction === 'none' && ui.restoreUnits === 'confirming-g20' && FEEDER_ACK.test(line);
+        if (reference === ui.reference && !homed && !fault && !reset && !drained && !manualG20Ack && ui.tcAction === 'none') return;
         ui.reference = reference;
+        if (manualG20Ack) ui.restoreUnits = /^ok\b/i.test(line) ? 'none' : 'aborted';
+        if (ui.tcAction === 'read' && ui.setterSource === 'stored') {
+            const value = parseDebugValue(line);
+            if (value !== null) ui.tcSetterReply = value;
+        }
         if (drained) machine = { ...machine, feeder: 'idle', feederQueue: 0 };
-        if (fault) interruptToolChange(`The controller answered "${line}".`, alarm ? 'alarm' : 'error');
-        else {
+        if (reset) {
+            ui.restoreUnits = 'none';
+            interruptToolChange('The controller was reset.', 'reset');
+            clearSetter('unverified');
+        } else if (fault) {
+            interruptToolChange(`The controller answered "${line}".`, alarm ? 'alarm' : 'error');
+        } else if (homed) {
+            interruptToolChange('The machine is homing.', 'homing');
+            clearSetter('unverified');
+        } else {
             // CNCjs shows the report a block asks for before its controller:state,
             // and the block may end on it: a press still held when Z stopped is in it
             const reportTouch = touchFromStatusLine(line);
             if (reportTouch !== null) followToolChangeTouch(reportTouch, true);
             followToolChangeBlock({ type: 'read', line });
         }
-        if (reset) {
-            interruptToolChange('The controller was reset.', 'reset');
-            ui.setterCheck = 'unverified';
-        }
     }
     if (name === 'workflow:state') {
         // a program start, or a resume: CNCjs reads the policy at each M6 it streams
         const running = args[0] === 'running' && machine.workflowState !== 'running';
         machine = { ...machine, workflowState: args[0] };
-        if (running && portReady()) checkToolPolicy();
+        // starting a new job clears any prior aborted G20 restore so a metric job is never forced into G20
+        if (running) {
+            ui.restoreUnits = 'none';
+            if (portReady()) checkToolPolicy();
+        }
     }
     if (name === 'sender:status') machine = { ...machine, sender: args[0] ?? null };
     if (name === 'workflow:state' || name === 'sender:status') {
-        ui.m6 = m6After(ui.m6, { type: 'observe', workflowState: machine.workflowState, pause: m6PauseOf(machine.workflowState, machine.sender) });
+        ui.m6 = m6After(ui.m6, {
+            type: 'observe',
+            workflowState: machine.workflowState,
+            pause: m6PauseOf(machine.workflowState, machine.sender),
+            senderStatus: machine.sender ? 'seen' : 'pending',
+        });
     }
     if (name === 'feeder:status') {
         const status = args[0] ?? {};
@@ -1068,15 +1266,21 @@ function usePort(port) {
     if (link) link.close();
     link = null;
     ui.run = 'closed';
-    // another machine: nothing read or measured on this one carries over
     clearToolChangeBlock();
     ui.tcDone = 'none';
-    ui.tcResult = null;
     ui.reference = emptyReference();
-    ui.m6 = initialM6();
     ui.autoRead = 'due';
-    ui.setterCheck = 'unverified';
     ui.restingReports = NO_REST;
+    // restore persisted state for this port; switching to a different port clears the previous port's session
+    const restored = loadSession(storage, port);
+    ui.setterCheck = restored.setterCheck;
+    ui.setterSource = restored.setterCheck === 'passed' ? 'stored' : 'none';
+    ui.setterToken = restored.setterToken;
+    ui.restoreUnits = restored.restoreUnits;
+    ui.m6 = restored.m6;
+    ui.tcResult = restored.tcResult;
+    // reset lastSession so switching to a new port overwrites any previous port's stored session in render()
+    lastSession = { port: null, setterCheck: null, setterToken: null, restoreUnits: null, m6: null, tcResult: null };
     forgetToolPolicy();
     machine = { ...NO_MACHINE, port, link: port ? 'connecting' : 'no-port' };
     if (port) link = joinPort({ token: cncjsToken, port, onEvent: onCncjs });

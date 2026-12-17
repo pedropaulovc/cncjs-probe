@@ -95,7 +95,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
 .kv { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; font-size: 12px; }
 .kv .num { font-family: var(--font-num); text-align: right; }
 #tc-reference[data-state="ok"] #tc-state { color: var(--ok); }
-#tc-reference[data-state="stale"] #tc-state, #tc-reference[data-state="missing"] #tc-state { color: var(--off); }
+#tc-reference[data-state="stale"] #tc-state, #tc-reference[data-state="wrong-wcs"] #tc-state, #tc-reference[data-state="missing"] #tc-state { color: var(--off); }
 #tc-setter-check { margin-left: 6px; font-weight: bold; }
 #tc-setter-check[data-state="passed"] { color: var(--ok); }
 #tc-setter-check[data-state="failed"] { color: var(--off); }
@@ -160,7 +160,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
   </section>
 
   <section id="tool-change" aria-label="Tool change" hidden>
-    <p class="text-muted" style="margin:0;font-size:12px">Measures each tool on a fixed setter against a reference the controller keeps: work Z0 in G54 Z, the setter reference R in G59.3 Z, a copy of G54 Z in G59.3 X, and G59.3 Y = 1 once a reference is stored. Positions are machine mm (Settings). The widget keeps CNCjs's Tool Change Policy on <strong>Ignore M6 commands</strong>.</p>
+    <p class="text-muted" style="margin:0;font-size:12px">Measures each tool on a fixed setter against a reference the controller keeps: work Z0 in the active WCS (G54–G59), the setter reference R in G59.3 Z, a copy of work Z0 in G59.3 X, and the WCS number (1–6) in G59.3 Y. Positions are machine mm (Settings); modal units (G20/G21) are restored after each block. The widget keeps CNCjs's Tool Change Policy on <strong>Ignore M6 commands</strong>.</p>
 
     <div class="panel" id="tc-m6" role="region" aria-labelledby="tc-m6-title" hidden>
       <h2 id="tc-m6-title">Program paused at M6</h2>
@@ -180,7 +180,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
     <div class="panel" id="tc-reference" data-state="unknown" role="region" aria-labelledby="tc-reference-title">
       <h2 id="tc-reference-title">Reference</h2>
       <div class="kv">
-        <span>Work Z0 (G54 Z)</span><span class="num" id="tc-g54z"></span>
+        <span id="tc-workz-label">Work Z0 (G54 Z)</span><span class="num" id="tc-workz"></span>
         <span>Setter reference R (G59.3 Z)</span><span class="num" id="tc-r"></span>
         <span>Tool length offset (TLO)</span><span class="num" id="tc-tlo"></span>
         <span>State</span><strong id="tc-state"></strong>
@@ -188,8 +188,8 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
       <p class="text-muted" id="tc-state-note"></p>
       <div id="tc-result" hidden>
         <div class="kv">
-          <span>Previous G54 Z</span><span class="num" id="tc-before"></span>
-          <span>New G54 Z</span><span class="num" id="tc-after"></span>
+          <span id="tc-before-label">Previous G54 Z</span><span class="num" id="tc-before"></span>
+          <span id="tc-after-label">New G54 Z</span><span class="num" id="tc-after"></span>
         </div>
         <p id="tc-diff" style="margin-top:4px"></p>
       </div>
@@ -198,7 +198,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
     <div>
       <p class="lbl">Setup <span id="tc-setter-check" data-state="unverified"></span></p>
       <p id="tc-policy" data-state="unread" title="CNCjs's Tool Change Policy, as read back from CNCjs. The widget sets it to Ignore M6 commands on joining or reopening a port and when a program runs; Resume program stays locked while it reads anything else."></p>
-      <p class="text-muted" id="tc-lock" style="margin:0 0 4px;font-size:12px">Run the Setter press test first: the buttons that search for the setter stay off until it passes in this page.</p>
+      <p class="text-muted" id="tc-lock" style="margin:0 0 4px;font-size:12px">Run the Setter press test first: the buttons that search for the setter stay off until it passes (kept until the controller resets, re-homes, or fails a setter search).</p>
       <div class="steps">
         <button type="button" class="btn btn-default" data-tc="pressTest" title="Daily, before the first tool measurement. Z goes to machine -12 at the current XY, then creeps up until you press the setter plunger. Changes no offsets.">Setter press test</button>
         <button type="button" class="btn btn-default" data-tc="zeroReference" title="With the 3D probe only, 3-8 mm above the stock: tap the stylus, then it sets work Z0 on the stock and stores the setter reference. A cutter would plunge into the stock.">Z zero + setter reference (3D probe only)</button>
@@ -216,7 +216,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
       <p class="lbl">Checks</p>
       <div class="steps">
         <button type="button" class="btn btn-default" data-tc="check" title="Three slow touches on the setter with the current tool. Changes no offsets; the three PRB Z values in the console should agree within 0.01 mm.">Setter check</button>
-        <button type="button" class="btn btn-default" data-tc="status" title="No motion: restores G21 G94 G90 G49, cancels a probe motion mode and reads the probe pins and offsets ($/probe, $#). Run it after any alarm.">Status</button>
+        <button type="button" class="btn btn-default" data-tc="status" title="No motion: restores G94 G90 G49, cancels a probe motion mode and reads the probe pins and offsets ($/probe, $#). Leaves G20/G21 and WCS unchanged. Run it after any alarm.">Status</button>
       </div>
     </div>
     <p class="text-muted" id="tc-note" style="margin:0;font-size:12px"></p>
