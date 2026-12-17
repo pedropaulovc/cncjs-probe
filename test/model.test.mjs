@@ -87,7 +87,9 @@ test('session state persists per port and drops corrupt or cross-port entries', 
     const storage = memoryStorage();
     const session = {
         setterCheck: 'passed',
-        m6: { state: 'measured', pause: { line: 120, msg: 'M6 T2' } },
+        setterToken: 482917,
+        restoreUnits: 'G20',
+        m6: { state: 'measured', pause: { line: 120, msg: 'M6 T2', name: 'part.nc', total: 900 } },
         tcResult: { wcs: 'G55', before: -180.5, after: -165.2 },
     };
     saveSession(storage, 'COM7', session);
@@ -97,14 +99,24 @@ test('session state persists per port and drops corrupt or cross-port entries', 
     // no port never overwrites the stored port's session
     saveSession(storage, null, emptySession());
     assert.deepEqual(loadSession(storage, 'COM7'), session);
-    // invalid fields fall back to safe defaults; unnumbered M6 pauses are not restored
+    // passed without a valid controller marker token falls back to unverified
+    storage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ port: 'COM7', setterCheck: 'passed', setterToken: null }));
+    assert.equal(loadSession(storage, 'COM7').setterCheck, 'unverified');
+    // invalid fields fall back to safe defaults; unnumbered M6 pauses and coerced strings/booleans are rejected
     storage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
         port: 'COM7',
         setterCheck: 'bogus',
+        setterToken: '482917',
+        restoreUnits: 'G21',
         m6: { state: 'measured', pause: { line: null, msg: 'M6' } },
-        tcResult: { wcs: 'G99', before: -10, after: -12 },
+        tcResult: { wcs: 'G54', before: '', after: true },
     }));
     assert.deepEqual(loadSession(storage, 'COM7'), emptySession());
+    storage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
+        port: 'COM7',
+        tcResult: { wcs: 'G54', before: false, after: [] },
+    }));
+    assert.equal(loadSession(storage, 'COM7').tcResult, null);
     storage.setItem(SESSION_STORAGE_KEY, '{not json');
     assert.deepEqual(loadSession(storage, 'COM7'), emptySession());
 });

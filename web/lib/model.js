@@ -18,6 +18,7 @@ export const SESSION_STORAGE_KEY = 'cncjs-probe:session';
 
 const MODES = ['toolChange', 'zero'];
 const SETTER_STATES = ['unverified', 'passed', 'failed'];
+const RESTORE_UNITS = ['none', 'G20'];
 const M6_STATES = [M6_NONE, M6_PAUSED, M6_PARKED, M6_MEASURED, M6_RESUMED];
 
 export const defaultSettings = () => ({
@@ -82,29 +83,37 @@ export const saveSettings = (storage, settings) => {
 export const selectedCommand = (settings) => ZERO_COMMANDS.find((c) => c.id === settings.command) ?? ZERO_COMMANDS[0];
 
 // The lines the Probe button sends. -> { lines } or { reason }.
-export const zeroRoutine = (settings) => zeroBlock(settings.probe, selectedCommand(settings));
+export const zeroRoutine = (settings, options) => zeroBlock(settings.probe, selectedCommand(settings), options);
 
-export const emptySession = () => ({ setterCheck: 'unverified', m6: initialM6(), tcResult: null });
+export const emptySession = () => ({
+    setterCheck: 'unverified',
+    setterToken: null,
+    restoreUnits: 'none',
+    m6: initialM6(),
+    tcResult: null,
+});
 
 const validM6 = (saved) => {
     if (!isObject(saved) || !M6_STATES.includes(saved.state)) return initialM6();
     if (saved.state === M6_NONE) return initialM6();
     // only restore an M6 pause that carries a line count CNCjs can match on reconnect
     if (!isObject(saved.pause) || !Number.isFinite(saved.pause.line)) return initialM6();
-    return { state: saved.state, pause: { line: saved.pause.line, msg: String(saved.pause.msg ?? '') } };
+    const name = typeof saved.pause.name === 'string' ? saved.pause.name : null;
+    const total = Number.isFinite(saved.pause.total) ? saved.pause.total : null;
+    return { state: saved.state, pause: { line: saved.pause.line, msg: String(saved.pause.msg ?? ''), name, total } };
 };
 
 const validTcResult = (saved) => {
     if (!isObject(saved) || !WCS_NAMES.includes(saved.wcs)) return null;
-    const before = saved.before === null ? null : Number(saved.before);
-    const after = saved.after === null ? null : Number(saved.after);
-    if (before !== null && !Number.isFinite(before)) return null;
-    if (after !== null && !Number.isFinite(after)) return null;
-    return { wcs: saved.wcs, before, after };
+    if (saved.before !== null && !Number.isFinite(saved.before)) return null;
+    if (saved.after !== null && !Number.isFinite(saved.after)) return null;
+    return { wcs: saved.wcs, before: saved.before, after: saved.after };
 };
 
-// Restores persisted per-port session state (setter verification, M6 progress,
-// last measurement) across iframe reloads, socket reconnects and port reopens.
+const validSetterToken = (value) => Number.isInteger(value) && value >= 100000 && value <= 999999;
+
+// Restores persisted per-port session state (setter verification + controller token,
+// pending G20 restore, M6 progress, last measurement) across reloads and reconnects.
 export const loadSession = (storage, port) => {
     if (!port) return emptySession();
     let saved = null;
@@ -114,8 +123,14 @@ export const loadSession = (storage, port) => {
         return emptySession();
     }
     if (!isObject(saved) || saved.port !== port) return emptySession();
+    let setterCheck = SETTER_STATES.includes(saved.setterCheck) ? saved.setterCheck : 'unverified';
+    const setterToken = validSetterToken(saved.setterToken) ? saved.setterToken : null;
+    // a stored 'passed' check needs its controller marker token to verify against FluidNC
+    if (setterCheck === 'passed' && setterToken === null) setterCheck = 'unverified';
     return {
-        setterCheck: SETTER_STATES.includes(saved.setterCheck) ? saved.setterCheck : 'unverified',
+        setterCheck,
+        setterToken: setterCheck === 'passed' ? setterToken : null,
+        restoreUnits: RESTORE_UNITS.includes(saved.restoreUnits) ? saved.restoreUnits : 'none',
         m6: validM6(saved.m6),
         tcResult: validTcResult(saved.tcResult),
     };
@@ -127,6 +142,8 @@ export const saveSession = (storage, port, session) => {
         storage?.setItem(SESSION_STORAGE_KEY, JSON.stringify({
             port,
             setterCheck: session.setterCheck,
+            setterToken: session.setterToken ?? null,
+            restoreUnits: session.restoreUnits ?? 'none',
             m6: session.m6,
             tcResult: session.tcResult,
         }));

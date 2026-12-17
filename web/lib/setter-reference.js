@@ -80,22 +80,44 @@ export const toolChangeProblems = (tc, zTravel = DEFAULT_Z_TRAVEL) => {
 // The tap gate's longest wait in seconds: it creeps tapGate mm at tapGateFeed mm/min.
 export const tapGateSeconds = (tc) => Math.round((tc.tapGate / tc.tapGateFeed) * 60);
 
-// Index of a block's tap gate (a G38.2 creep up), or -1.
-export const tapGateLine = (lines) => lines.findIndex((line) => /^G91 G38\.2 Z\d/.test(line));
+// Index of a block's tap gate (a G38.2 creep up that is not an o-word interlock), or -1.
+export const tapGateLine = (lines) => lines.findIndex((line, i) => /^G91 G38\.2 Z\d/.test(line) && !/^o\d+\s+if\b/i.test(lines[i - 1] ?? ''));
 
 // Index of a block's setter search (a relative G38.2 down from the swap Z), or -1.
 export const setterSearchLine = (lines) => lines.findIndex((line) => /^G91 G38\.2 Z-/.test(line));
 
 export const WCS_NAMES = Object.freeze(['G54', 'G55', 'G56', 'G57', 'G58', 'G59']);
 
-// Controller-side save/restore of G20/G21 and active WCS Z parameter lookup.
+// Controller-side save/restore of G20/G21, WCS bounds guard, and active WCS Z lookup.
 const SAVE_UNITS = '#<_probe_metric>=#<_metric>';
 const RESTORE_UNITS = 'G[20 + #<_probe_metric>]';
 // #5220 is 1..6 for G54..G59; WCS offsets are 20 apart (#5223, #5243, ..., #5323).
 const ACTIVE_WCS_Z = '#[5203 + #5220 * 20]';
+const WCS_GUARD = ['o100 if [[#5220 LT 1] OR [#5220 GT 6]]', `G91 G38.2 Z${n(INTERLOCK_RISE)} F10`, 'o100 endif', 'G90'];
 
-// The blocks each action sends. -> { blocks: { [action]: lines } } or { reason }.
-export const toolChangeBlocks = (tc, zTravel = DEFAULT_Z_TRAVEL) => {
+// Volatile FluidNC global parameter used to confirm the controller did not reboot
+// since the last Setter press test (only set when pressTest passes, never by 3D probes).
+export const SETTER_MARKER_PARAM = '#<_cncjs_setter_ok>';
+export const setterMarkerAssign = (token) => `${SETTER_MARKER_PARAM}=${token}`;
+export const VERIFY_SETTER_AND_READ = [
+    `o100 if [EXISTS[${SETTER_MARKER_PARAM}]]`,
+    `D${SETTER_MARKER_PARAM}`,
+    'o100 endif',
+    '$#',
+];
+
+// Parses FluidNC's `D<expr>` debug output (`[MSG:INFO: Value is 123456.000]`) -> number or null.
+const DEBUG_VALUE = /^\[MSG:INFO:\s*Value is ([^\]]+)\]$/i;
+export const parseDebugValue = (line) => {
+    const match = DEBUG_VALUE.exec(String(line ?? '').trim());
+    if (!match) return null;
+    const value = Number(match[1].trim());
+    return Number.isFinite(value) ? value : null;
+};
+
+// The blocks each action sends. restoreUnits: 'none' | 'G20' (when an earlier
+// aborted block left a G20 machine in G21, restore G20 directly). -> { blocks } or { reason }.
+export const toolChangeBlocks = (tc, zTravel = DEFAULT_Z_TRAVEL, { restoreUnits = 'none' } = {}) => {
     const problems = Object.entries(toolChangeProblems(tc, zTravel));
     if (problems.length) {
         const [key, message] = problems[0];
@@ -108,29 +130,33 @@ export const toolChangeBlocks = (tc, zTravel = DEFAULT_Z_TRAVEL) => {
     const setterTouch = [`G91 G38.2 Z-${n(tc.setterSearch)} F${n(tc.setterFeed)}`, ...slowTouch, 'G90'];
     const storeReference = `G10 L2 P9 X${ACTIVE_WCS_Z} Y#5220 Z[#5063 - ${ACTIVE_WCS_Z}]`;
     const tapGate = `G91 G38.2 Z${n(tc.tapGate)} F${n(tc.tapGateFeed)}`;
+    const save = restoreUnits === 'G20' ? [] : [SAVE_UNITS];
+    const restore = restoreUnits === 'G20' ? 'G20' : RESTORE_UNITS;
+    const statusModal = restoreUnits === 'G20' ? 'G20 G94 G90 G49' : 'G94 G90 G49';
     return {
         blocks: {
-            pressTest: ['M5', SAVE_UNITS, 'G21 G94 G90 G49', `G53 G0 Z${n(PRESS_TEST_Z)}`, tapGate, 'G90 G0', RESTORE_UNITS],
+            pressTest: ['M5', ...save, 'G21 G94 G90 G49', `G53 G0 Z${n(PRESS_TEST_Z)}`, tapGate, 'G90 G0', restore],
             zeroReference: [
-                'M5', SAVE_UNITS, 'G21 G94 G90 G49',
+                'M5', ...save, 'G21 G94 G90 G49',
+                ...WCS_GUARD,
                 tapGate, 'G4 P2',
                 `G38.2 Z-${n(tc.stockSearch)} F${n(tc.stockFeed)}`, ...slowTouch, 'G90',
                 'G10 L2 P0 Z[#5063]',
                 ...overSetter, ...setterTouch,
-                storeReference, travel, RESTORE_UNITS, '$#',
+                storeReference, travel, restore, '$#',
             ],
-            reference: ['M5', SAVE_UNITS, 'G21 G94 G90 G49', ...overSetter, ...setterTouch, storeReference, travel, RESTORE_UNITS, '$#'],
-            go: ['M5', SAVE_UNITS, 'G21 G94 G90 G49', ...overSetter, RESTORE_UNITS],
+            reference: ['M5', ...save, 'G21 G94 G90 G49', travel, ...WCS_GUARD, ...overSetter.slice(1), ...setterTouch, storeReference, travel, restore, '$#'],
+            go: ['M5', ...save, 'G21 G94 G90 G49', ...overSetter, restore],
             measure: [
-                'M5', SAVE_UNITS, 'G21 G94 G90 G49', travel,
-                // interlock: ALARM 5 when active WCS Z changed since the reference, or reference is missing / for another WCS
-                `o100 if [[#5381 NE ${ACTIVE_WCS_Z}] OR [#5382 NE #5220]]`, 'G91 G38.2 Z0.1 F10', 'o100 endif', 'G90',
+                'M5', ...save, 'G21 G94 G90 G49', travel,
+                // interlock: ALARM 5 when active WCS is outside G54-G59, active WCS Z changed since the reference, or reference is missing / for another WCS
+                `o100 if [[#5220 LT 1] OR [#5220 GT 6] OR [#5381 NE ${ACTIVE_WCS_Z}] OR [#5382 NE #5220]]`, `G91 G38.2 Z${n(INTERLOCK_RISE)} F10`, 'o100 endif', 'G90',
                 ...overSetter.slice(1), ...setterTouch,
-                'G10 L2 P0 Z[#5063 - #5383]', `G10 L2 P9 X${ACTIVE_WCS_Z}`, travel, RESTORE_UNITS, '$#',
+                'G10 L2 P0 Z[#5063 - #5383]', `G10 L2 P9 X${ACTIVE_WCS_Z}`, travel, restore, '$#',
             ],
-            check: ['M5', SAVE_UNITS, 'G21 G94 G90 G49', ...overSetter, ...setterTouch.slice(0, -1), ...slowTouch, ...slowTouch, 'G90', travel, RESTORE_UNITS],
-            // no $G: CNCjs hides its ok and the feeder would wait forever; no G21 so units stay untouched
-            status: ['G94 G90 G49', 'G0', '$/probe', '$#'],
+            check: ['M5', ...save, 'G21 G94 G90 G49', ...overSetter, ...setterTouch.slice(0, -1), ...slowTouch, ...slowTouch, 'G90', travel, restore],
+            // no $G: CNCjs hides its ok and the feeder would wait forever; restores G20 only after an aborted G20 block
+            status: [statusModal, 'G0', '$/probe', '$#'],
         },
     };
 };
@@ -213,35 +239,19 @@ export const parseOffsetLine = (line) => {
     return { name: match[1], values };
 };
 
-// Grbl/FluidNC probe report: `[PRB:x,y,z:1]` (succeeded) or `[PRB:0,0,0:0]`
-// (re-zeroed on reboot or after a failed probe). -> { values, result } or null.
-const PROBE_LINE = /^\[PRB:([^\]:]+):([01])\]$/;
-export const parseProbeLine = (line) => {
-    const match = PROBE_LINE.exec(String(line).trim());
-    if (!match) return null;
-    const values = match[1].split(',').map((v) => (v.trim() === '' ? NaN : Number(v)));
-    if (!values.every(Number.isFinite)) return null;
-    return { values, result: match[2] === '1' ? 'succeeded' : 'failed' };
-};
-
 // What the last $# said, in mm. wcs: { G54..G59: [x, y, z] }; g593: [x, y, z] | null;
-// tlo: number[] | null; prb: { values, result } | null; reads counts the G59.3
-// lines seen, so a step can tell a reading came after it.
-export const emptyReference = () => ({ wcs: {}, g593: null, tlo: null, prb: null, reads: 0 });
+// tlo: number[] | null; reads counts the G59.3 lines seen, so a step can tell a reading came after it.
+export const emptyReference = () => ({ wcs: {}, g593: null, tlo: null, reads: 0 });
 
 // -> the reference after one controller line (the same object when it is not a
 // $# line). mmPerUnit is 25.4 when the controller reports inches ($13=1).
 export const referenceAfter = (reference, line, mmPerUnit = 1) => {
     const parsed = parseOffsetLine(line);
-    if (parsed) {
-        const scaled = parsed.values.map((v) => v * mmPerUnit);
-        if (WCS_NAMES.includes(parsed.name)) return { ...reference, wcs: { ...reference.wcs, [parsed.name]: scaled } };
-        if (parsed.name === 'G59.3') return { ...reference, g593: scaled, reads: reference.reads + 1 };
-        return { ...reference, tlo: scaled };
-    }
-    const probe = parseProbeLine(line);
-    if (probe) return { ...reference, prb: { values: probe.values.map((v) => v * mmPerUnit), result: probe.result } };
-    return reference;
+    if (!parsed) return reference;
+    const scaled = parsed.values.map((v) => v * mmPerUnit);
+    if (WCS_NAMES.includes(parsed.name)) return { ...reference, wcs: { ...reference.wcs, [parsed.name]: scaled } };
+    if (parsed.name === 'G59.3') return { ...reference, g593: scaled, reads: reference.reads + 1 };
+    return { ...reference, tlo: scaled };
 };
 
 const sameAt3 = (a, b) => Number(a.toFixed(3)) === Number(b.toFixed(3));
@@ -262,20 +272,17 @@ export const referenceWcs = (reference) => {
     return WCS_NAMES[index - 1];
 };
 
-// -> 'unknown' (not read yet) | 'missing' (G59.3 Y is not 1..6) |
-// 'wrong-wcs' (stored for a different WCS than activeWcs) |
+// -> 'unknown' (not read yet, or activeWcs not confirmed) | 'missing' (G59.3 Y is not 1..6) |
+// 'wrong-wcs' (activeWcs outside G54-G59, or stored for a different WCS than activeWcs) |
 // 'stale' (G59.3 X is not active WCS Z, to 3 decimals) | 'ok'
 export const referenceState = (reference, activeWcs) => {
     const { wcs, g593 } = reference;
-    if (!g593 || g593.length < 3) return REFERENCE_UNKNOWN;
+    if (!g593 || g593.length < 3 || !activeWcs) return REFERENCE_UNKNOWN;
+    if (!WCS_NAMES.includes(activeWcs)) return REFERENCE_WRONG_WCS;
     const storedWcs = referenceWcs(reference);
-    if (!storedWcs) {
-        const targetWcs = WCS_NAMES.includes(activeWcs) ? activeWcs : 'G54';
-        const target = wcs[targetWcs];
-        return target && target.length >= 3 ? REFERENCE_MISSING : REFERENCE_UNKNOWN;
-    }
-    if (WCS_NAMES.includes(activeWcs) && storedWcs !== activeWcs) return REFERENCE_WRONG_WCS;
-    const target = wcs[storedWcs];
+    const target = wcs[activeWcs];
+    if (!storedWcs) return target && target.length >= 3 ? REFERENCE_MISSING : REFERENCE_UNKNOWN;
+    if (storedWcs !== activeWcs) return REFERENCE_WRONG_WCS;
     if (!target || target.length < 3) return REFERENCE_UNKNOWN;
     if (!sameAt3(g593[0], target[2])) return REFERENCE_STALE;
     return REFERENCE_OK;
@@ -302,31 +309,44 @@ const M6_ACTIVE = [M6_PAUSED, M6_PARKED, M6_MEASURED];
 export const initialM6 = () => ({ state: M6_NONE, pause: null });
 export const m6Active = (m6) => M6_ACTIVE.includes(m6.state);
 
-// -> { line, msg } when CNCjs holds the program at an M6, else null. `line` (lines
-// sent so far) tells one M6 from the next.
+// -> { line, msg, name, total } when CNCjs holds the program at an M6, else null.
+// `line`, `msg`, `name` and `total` tell one M6 pause from another across reloads.
 export const m6PauseOf = (workflowState, sender) => {
     if (workflowState !== 'paused' || !sender?.hold || sender.holdReason?.data !== 'M6') return null;
-    return { line: sender.sent ?? null, msg: String(sender.holdReason.msg ?? '') };
+    return {
+        line: sender.sent ?? null,
+        msg: String(sender.holdReason.msg ?? ''),
+        name: typeof sender.name === 'string' ? sender.name : null,
+        total: Number.isFinite(sender.total) ? sender.total : null,
+    };
 };
 
-// event: { type: 'observe', workflowState, pause } after workflow:state or sender:status;
-// { type: 'sent', action }; { type: 'done', action, reference }; { type: 'resume' };
-// { type: 'interrupted' } on Stop, an alarm, a failed line, a controller reset or
-// another routine moving the head; { type: 'reset' } when the port closes.
+// event: { type: 'observe', workflowState, pause, senderStatus } after workflow:state
+// or sender:status (senderStatus: 'pending' | 'seen'); { type: 'sent', action };
+// { type: 'done', action, reference }; { type: 'resume' }; { type: 'interrupted' } on
+// Stop, an alarm, a failed line, a controller reset or another routine moving the head;
+// { type: 'reset' } when the port closes.
 export const m6After = (m6, event) => {
     if (event.type === 'reset') return initialM6();
-    // the head may not be where Go left it, nor G54 what Measure set: start over
+    // the head may not be where Go left it, nor work Z what Measure set: start over
     if (event.type === 'interrupted') return m6Active(m6) ? { ...m6, state: M6_PAUSED } : m6;
     if (event.type === 'observe') {
-        const { workflowState, pause } = event;
+        const { workflowState, pause, senderStatus = 'pending' } = event;
         if (pause) {
             // a pause CNCjs reported without a line count is never known to be the same one
-            const samePause = pause.line !== null && m6.pause?.line === pause.line && (m6Active(m6) || m6.state === M6_RESUMED);
+            const samePause = pause.line !== null
+                && m6.pause?.line === pause.line
+                && m6.pause?.msg === pause.msg
+                && (m6.pause?.name ?? null) === (pause.name ?? null)
+                && (m6.pause?.total ?? null) === (pause.total ?? null)
+                && (m6Active(m6) || m6.state === M6_RESUMED);
             // still held at the pause just resumed: CNCjs has not said running yet
             return samePause ? { ...m6, pause } : { state: M6_PAUSED, pause };
         }
         // stopped, or the program ended
         if (workflowState === 'idle') return initialM6();
+        // sender:status arrived and confirmed this pause is not an M6 hold (e.g. M0 or manual pause)
+        if (workflowState === 'paused' && senderStatus === 'seen') return initialM6();
         // resumed from CNCjs's own toolbar
         if (workflowState === 'running' && m6Active(m6)) return { ...m6, state: M6_RESUMED };
         return m6;

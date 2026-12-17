@@ -11,18 +11,20 @@ import {
     M6_PARKED,
     M6_PAUSED,
     M6_RESUMED,
+    VERIFY_SETTER_AND_READ,
     canResume,
     emptyReference,
     initialM6,
     m6After,
     m6PauseOf,
+    parseDebugValue,
     parseOffsetLine,
-    parseProbeLine,
     referenceAfter,
     referenceState,
     referenceWcs,
     blockAfter,
     sentBlock,
+    setterMarkerAssign,
     setterSearchLine,
     statusReportState,
     tapGateLine,
@@ -49,6 +51,8 @@ const macro = async (file) => (await readFile(new URL(`./fixtures/setter-macros/
     .map((line) => line.replace(/\([^)]*\)/g, '').trim())
     .filter(Boolean);
 
+const WCS_GUARD = ['o100 if [[#5220 LT 1] OR [#5220 GT 6]]', 'G91 G38.2 Z0.1 F10', 'o100 endif', 'G90'];
+
 // Transforms one of the original G54/G21-only fixture macros into its current
 // active-WCS, unit-preserving block so we verify the motion core stays aligned.
 const expectedFromFixture = (action, lines) => {
@@ -57,6 +61,11 @@ const expectedFromFixture = (action, lines) => {
     for (const line of lines) {
         if (line === 'G21 G94 G90 G49' || line === 'G21 G94 G90 G49 G54') {
             out.push('#<_probe_metric>=#<_metric>', 'G21 G94 G90 G49');
+            if (action === 'zeroReference') out.push(...WCS_GUARD);
+            continue;
+        }
+        if (action === 'reference' && line === 'G53 G0 Z-5' && out.at(-1) === 'G21 G94 G90 G49') {
+            out.push(line, ...WCS_GUARD);
             continue;
         }
         if (line === 'G10 L2 P1 Z[#5063]') {
@@ -76,7 +85,7 @@ const expectedFromFixture = (action, lines) => {
             continue;
         }
         if (line === 'o100 if [[#5381 NE #5223] OR [#5382 NE 1]]') {
-            out.push('o100 if [[#5381 NE #[5203 + #5220 * 20]] OR [#5382 NE #5220]]');
+            out.push('o100 if [[#5220 LT 1] OR [#5220 GT 6] OR [#5381 NE #[5203 + #5220 * 20]] OR [#5382 NE #5220]]');
             continue;
         }
         if (line === '$#') {
@@ -104,17 +113,27 @@ test('with the default settings every block matches its validated core, preservi
         assert.equal(blocks[action][1], '#<_probe_metric>=#<_metric>', action);
         assert.ok(blocks[action].includes('G[20 + #<_probe_metric>]'), action);
     }
+    // restoreUnits G20 restores G20 directly on Status and every motion block
+    const g20 = toolChangeBlocks(defaultSettings().toolChange, undefined, { restoreUnits: 'G20' }).blocks;
+    assert.equal(g20.status[0], 'G20 G94 G90 G49');
+    for (const action of ['pressTest', 'zeroReference', 'reference', 'go', 'measure', 'check']) {
+        assert.equal(g20[action].includes('#<_probe_metric>=#<_metric>'), false, action);
+        assert.ok(g20[action].includes('G20'), action);
+    }
 });
 
 test('CNCjs\'s feeder passes every line through translate-expression unchanged', () => {
     // CNCjs cannot evaluate the controller's #parameters, so it leaves [#…] as it was
     const odd = { ...DEFAULT_TOOL_CHANGE, setterX: -12.34567, setterY: 0.0001, swapZ: -60.5, backOff: 1.25, slowFeed: 12 };
+    const context = { global: {}, posx: 1, posy: 2, posz: 3, mposx: -1, mposy: -2, mposz: -3, params: {} };
     for (const tc of [DEFAULT_TOOL_CHANGE, odd]) {
         const { blocks } = toolChangeBlocks(tc);
         for (const line of Object.values(blocks).flat()) {
-            const context = { global: {}, posx: 1, posy: 2, posz: 3, mposx: -1, mposy: -2, mposz: -3, params: {} };
             assert.equal(translateExpression(line, context), line);
         }
+    }
+    for (const line of [...VERIFY_SETTER_AND_READ, setterMarkerAssign(482917)]) {
+        assert.equal(translateExpression(line, context), line);
     }
 });
 
@@ -125,30 +144,35 @@ test('positions are written with at most 3 decimals and no -0', () => {
     assert.equal(blocks.go.at(-1), 'G[20 + #<_probe_metric>]');
 });
 
-test('$# lines: G54-G59, G59.3, TLO and PRB are read, anything else is not', () => {
+test('$# lines: G54-G59, G59.3 and TLO are read; FluidNC D debug values are parsed', () => {
     assert.deepEqual(parseOffsetLine('[G54:0.000,0.000,-180.594]'), { name: 'G54', values: [0, 0, -180.594] });
     assert.deepEqual(parseOffsetLine('[G55:1.000,2.000,-120.000]'), { name: 'G55', values: [1, 2, -120] });
     assert.deepEqual(parseOffsetLine('[G59:1,2,3]'), { name: 'G59', values: [1, 2, 3] });
     assert.deepEqual(parseOffsetLine(' [G59.3:-180.594,1.000,-30.644]\r'), { name: 'G59.3', values: [-180.594, 1, -30.644] });
     assert.deepEqual(parseOffsetLine('[TLO:0.000]'), { name: 'TLO', values: [0] });
     assert.deepEqual(parseOffsetLine('[TLO:0.000,0.000,0.000]'), { name: 'TLO', values: [0, 0, 0] });
-    assert.deepEqual(parseProbeLine('[PRB:-531.006,-150.781,-211.238:1]'), { values: [-531.006, -150.781, -211.238], result: 'succeeded' });
-    assert.deepEqual(parseProbeLine('[PRB:0.000,0.000,0.000:0]'), { values: [0, 0, 0], result: 'failed' });
+    assert.equal(parseDebugValue('[MSG:INFO: Value is 482917.000]'), 482917);
+    assert.equal(parseDebugValue('[MSG:INFO: Value is 0.000]'), 0);
     for (const line of ['[G28:0,0,0]', '[PRB:-531.006,-150.781,-211.238:1]', '[G54:0.000,,1.000]', '[G54:a,b,c]', 'ok', '[MSG:G54]']) {
         assert.equal(parseOffsetLine(line), null, line);
     }
-    for (const line of ['[G54:0,0,0]', '[PRB:0,0,0:2]', '[PRB:a,0,0:1]', 'ok']) {
-        assert.equal(parseProbeLine(line), null, line);
+    for (const line of ['[MSG:INFO: Value is nope]', '[G54:0,0,0]', 'ok']) {
+        assert.equal(parseDebugValue(line), null, line);
     }
 });
 
 const read = (...lines) => lines.reduce((reference, line) => referenceAfter(reference, line), emptyReference());
 
-test('reference state: unknown until read, then missing, wrong-wcs, stale or ok', () => {
-    assert.equal(referenceState(emptyReference()), 'unknown');
-    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]')), 'unknown');
-    assert.equal(referenceState(read('[G59.3:-180.594,1.000,-30.644]')), 'unknown');
-    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]'), 'G54'), 'ok');
+test('reference state: unknown until read and WCS confirmed, then missing, wrong-wcs, stale or ok', () => {
+    assert.equal(referenceState(emptyReference(), 'G54'), 'unknown');
+    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]'), 'G54'), 'unknown');
+    assert.equal(referenceState(read('[G59.3:-180.594,1.000,-30.644]'), 'G54'), 'unknown');
+    // activeWcs must be confirmed: undefined returns unknown, unsupported G59.1-G59.3 returns wrong-wcs
+    const g54 = read('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]');
+    assert.equal(referenceState(g54), 'unknown');
+    assert.equal(referenceState(g54, 'G59.1'), 'wrong-wcs');
+    assert.equal(referenceState(g54, 'G59.3'), 'wrong-wcs');
+    assert.equal(referenceState(g54, 'G54'), 'ok');
     // active WCS G55 with a G55 reference (G59.3 Y = 2)
     const g55 = read('[G54:0.000,0.000,-180.594]', '[G55:0.000,0.000,-120.250]', '[G59.3:-120.250,2.000,-30.644]');
     assert.equal(referenceWcs(g55), 'G55');
@@ -234,10 +258,10 @@ test('settings validation', () => {
     assert.match(reason, /Swap Z/);
 });
 
-const PAUSE_A = { line: 120, msg: 'M6 T2' };
-const PAUSE_B = { line: 480, msg: 'M6 T3' };
+const PAUSE_A = { line: 120, msg: 'M6 T2', name: 'job.nc', total: 900 };
+const PAUSE_B = { line: 480, msg: 'M6 T3', name: 'job.nc', total: 900 };
 const run = (events, from = initialM6()) => events.reduce(m6After, from);
-const pausedAt = (pause) => ({ type: 'observe', workflowState: 'paused', pause });
+const pausedAt = (pause) => ({ type: 'observe', workflowState: 'paused', pause, senderStatus: 'seen' });
 
 test('M6: Resume only after a Measure that finished with the reference OK', () => {
     let m6 = run([pausedAt(PAUSE_A)]);
@@ -285,16 +309,21 @@ test('M6: a new pause starts over; repeated reports of the same pause do not', (
     assert.equal(again.state, M6_PAUSED);
     assert.equal(canResume(again, 'ok'), false);
     // a pause reported without a line count is never the same pause
-    const unnumbered = run([pausedAt({ line: null, msg: 'M6' }), { type: 'done', action: 'measure', reference: 'ok' }]);
-    assert.equal(run([pausedAt({ line: null, msg: 'M6' })], unnumbered).state, M6_PAUSED);
+    const unnumbered = run([pausedAt({ line: null, msg: 'M6', name: 'job.nc', total: 900 }), { type: 'done', action: 'measure', reference: 'ok' }]);
+    assert.equal(run([pausedAt({ line: null, msg: 'M6', name: 'job.nc', total: 900 })], unnumbered).state, M6_PAUSED);
+    // a different job or message at the same line number is a new pause
+    assert.equal(run([pausedAt({ ...PAUSE_A, name: 'other.nc' })], measured).state, M6_PAUSED);
+    assert.equal(run([pausedAt({ ...PAUSE_A, msg: 'M6 T5' })], measured).state, M6_PAUSED);
 });
 
-test('M6: stopping the program or closing the port resets', () => {
+test('M6: stopping the program, a non-M6 pause or closing the port resets', () => {
     const measured = run([pausedAt(PAUSE_A), { type: 'done', action: 'measure', reference: 'ok' }]);
     assert.deepEqual(run([{ type: 'observe', workflowState: 'idle', pause: null }], measured), initialM6());
     assert.deepEqual(run([{ type: 'reset' }], measured), initialM6());
     // the workflow pauses before the sender reports the hold: nothing changes yet
-    assert.equal(run([{ type: 'observe', workflowState: 'paused', pause: null }], measured).state, M6_MEASURED);
+    assert.equal(run([{ type: 'observe', workflowState: 'paused', pause: null, senderStatus: 'pending' }], measured).state, M6_MEASURED);
+    // once sender:status arrives confirming a non-M6 pause (e.g. M0), M6 resets
+    assert.deepEqual(run([{ type: 'observe', workflowState: 'paused', pause: null, senderStatus: 'seen' }], measured), initialM6());
     // resumed from CNCjs's own toolbar
     assert.equal(run([{ type: 'observe', workflowState: 'running', pause: null }], measured).state, M6_RESUMED);
     // without a pause, tool change steps do not start one
@@ -302,7 +331,7 @@ test('M6: stopping the program or closing the port resets', () => {
 });
 
 test('M6: only CNCjs holding a paused program for M6 counts', () => {
-    const sender = (data) => ({ hold: true, holdReason: { data, msg: 'M6 T2' }, sent: 120 });
+    const sender = (data) => ({ hold: true, holdReason: { data, msg: 'M6 T2' }, sent: 120, name: 'job.nc', total: 900 });
     assert.deepEqual(m6PauseOf('paused', sender('M6')), PAUSE_A);
     assert.equal(m6PauseOf('running', sender('M6')), null);
     assert.equal(m6PauseOf('paused', sender('M0')), null);
@@ -311,20 +340,23 @@ test('M6: only CNCjs holding a paused program for M6 counts', () => {
     assert.equal(m6PauseOf('paused', null), null);
 });
 
-test('the tap gate wait follows its distance and feed', () => {
+test('the tap gate wait follows its distance and feed, skipping o-word interlocks', () => {
     assert.equal(tapGateSeconds(DEFAULT_TOOL_CHANGE), 30);
     assert.equal(tapGateSeconds({ ...DEFAULT_TOOL_CHANGE, tapGate: 4, tapGateFeed: 12 }), 20);
     const { blocks } = toolChangeBlocks(DEFAULT_TOOL_CHANGE);
     assert.equal(tapGateLine(blocks.pressTest), 4);
-    assert.equal(tapGateLine(blocks.zeroReference), 3);
+    assert.equal(tapGateLine(blocks.zeroReference), 7);
+    assert.equal(blocks.zeroReference[7], 'G91 G38.2 Z5 F10');
+    assert.equal(tapGateLine(blocks.measure), -1);
+    assert.equal(tapGateLine(blocks.reference), -1);
 });
 
 test('the setter search is the downward G91 search, not the stock search or a tap gate', () => {
     const { blocks } = toolChangeBlocks(DEFAULT_TOOL_CHANGE);
     // Z zero probes the stock (absolute G38.2 Z-20) before it searches for the setter
-    assert.equal(blocks.zeroReference[5], 'G38.2 Z-20 F150');
-    assert.equal(setterSearchLine(blocks.zeroReference), 13);
-    assert.equal(blocks.zeroReference[13], 'G91 G38.2 Z-265 F800');
+    assert.equal(blocks.zeroReference[9], 'G38.2 Z-20 F150');
+    assert.equal(setterSearchLine(blocks.zeroReference), 17);
+    assert.equal(blocks.zeroReference[17], 'G91 G38.2 Z-265 F800');
     // Measure's interlock (G91 G38.2 Z0.1) comes first and is not it
     assert.equal(setterSearchLine(blocks.measure), 10);
     assert.equal(setterSearchLine(blocks.reference), blocks.reference.indexOf('G91 G38.2 Z-265 F800'));

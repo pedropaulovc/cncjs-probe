@@ -78,16 +78,18 @@ area shows **Setter: not verified**, **passed** or **failed**.
   report during the creep or in the one it asks for once Z stopped.
 - It fails when the 3D probe stops Z instead, or when it ends in an alarm (ALARM
   5: the setter did not respond).
-- The passed state is persisted per port in the browser, so page/widget reloads,
-  socket reconnects and port close/reopen do not require re-testing while the
-  machine stays up and homed.
-- The setter goes back to not verified when the controller is reset, the machine
-  homes (`Home`), `$#` reports `[PRB:...:0]` (controller rebooted or a probe
-  failed while the page was away), you switch to another port, a press test does
-  not finish (Stop, an error line, a lost connection), or a block that had
-  already sent its setter search does not finish (an alarm, Stop, an error line,
-  a lost connection). A press test whose touch the widget did not see leaves it
-  not verified: run it again, holding the plunger until Z stops.
+- The passed state is persisted per port in the browser together with a volatile
+  FluidNC parameter (`#<_cncjs_setter_ok>`), so page/widget reloads, socket
+  reconnects and port close/reopen confirm the marker against the controller
+  (showing **Setter: verifying…** briefly) and keep **Setter: passed** while the
+  controller stayed up and homed. A 3D probe cannot satisfy this marker.
+- The setter goes back to not verified when the controller is reset or rebooted
+  (`#<_cncjs_setter_ok>` is cleared in FluidNC RAM), the machine homes (`Home`),
+  you switch to another port, a press test does not finish (Stop, an error line,
+  a lost connection), or a block that had already sent its setter search does
+  not finish (an alarm, Stop, an error line, a lost connection). A press test
+  whose touch the widget did not see leaves it not verified: run it again,
+  holding the plunger until Z stops.
 
 ### While a block runs
 
@@ -160,8 +162,12 @@ it resumes whether or not the new tool was measured.
 
 The blocks leave the machine in `G0 G90 G94 G49`, spindle off, feed F30, with
 the original unit mode (`G20` or `G21`) and active WCS (`G54`–`G59`) preserved.
-The program must turn the spindle back on, move XY before Z goes down, and give
-the first feed move an `F`.
+If a block on a `G20` machine aborts mid-way (Stop, alarm or error), the widget
+warns that modal units are in `G21`, keeps **Resume program** locked until
+`G20` is restored, and sends `G20` on the next **Status** or retry. The program
+must still turn the spindle back on, move XY before Z goes down, and give the
+first feed move an `F` (and re-asserting `G20` after `M6` in inch programs is
+good practice).
 
 ## Zero (3D probe XY)
 

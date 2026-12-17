@@ -9,12 +9,15 @@ const require = createRequire(import.meta.url);
 const translateExpression = require('./vendor/cncjs/server/lib/translate-expression.js').default;
 
 const command = (id) => ZERO_COMMANDS.find((c) => c.id === id);
-const block = (id, direction, probe = {}) => zeroBlock({ ...ZERO_DEFAULTS, ...probe, direction }, command(id)).lines;
+const block = (id, direction, probe = {}, options) => zeroBlock({ ...ZERO_DEFAULTS, ...probe, direction }, command(id), options).lines;
 
 test('XY from the bottom left: gSender\'s moves, active WCS from the triggers, units restored', () => {
     assert.deepEqual(block('XY Touch', 0), [
         '#<_probe_metric>=#<_metric>',
         'G21 G94',
+        'o100 if [[#5220 LT 1] OR [#5220 GT 6]]',
+        'G91 G38.2 X-0.1 F10',
+        'o100 endif',
         // off the edge, then beside the stock for X (XY retract + retraction + radius)
         'G91 G0 X-2',
         'G91 G0 Y13.451',
@@ -42,6 +45,9 @@ test('XY from the top right probes toward -X and -Y, so the edge is a radius bac
     assert.deepEqual(block('XY Touch', 2, { effectiveTipDiameter: 3, retractionDistance: 1.5, xyRetract3D: 7.25, probeFastFeedrate: 300, probeFeedrate: 40 }), [
         '#<_probe_metric>=#<_metric>',
         'G21 G94',
+        'o100 if [[#5220 LT 1] OR [#5220 GT 6]]',
+        'G91 G38.2 X0.1 F10',
+        'o100 endif',
         'G91 G0 X1.5',
         'G91 G0 Y-10.25',
         'G91 G38.2 X-30 F300',
@@ -67,6 +73,9 @@ test('X and Y alone probe only their axis, from the corner\'s side', () => {
     assert.deepEqual(block('X Touch', 3), [
         '#<_probe_metric>=#<_metric>',
         'G21 G94',
+        'o100 if [[#5220 LT 1] OR [#5220 GT 6]]',
+        'G91 G38.2 X0.1 F10',
+        'o100 endif',
         'G91 G38.2 X-30 F150',
         'G91 G0 X2',
         'G91 G38.2 X-3 F30',
@@ -79,6 +88,9 @@ test('X and Y alone probe only their axis, from the corner\'s side', () => {
     assert.deepEqual(block('Y Touch', 1), [
         '#<_probe_metric>=#<_metric>',
         'G21 G94',
+        'o100 if [[#5220 LT 1] OR [#5220 GT 6]]',
+        'G91 G38.2 Y0.1 F10',
+        'o100 endif',
         'G91 G38.2 Y-30 F150',
         'G91 G0 Y2',
         'G91 G38.2 Y-3 F30',
@@ -88,6 +100,12 @@ test('X and Y alone probe only their axis, from the corner\'s side', () => {
         'G90 G0',
         'G[20 + #<_probe_metric>]',
     ]);
+});
+
+test('restoreUnits G20 skips saving stuck G21 and restores G20 directly', () => {
+    const lines = block('X Touch', 0, {}, { restoreUnits: 'G20' });
+    assert.equal(lines[0], 'G21 G94');
+    assert.equal(lines.at(-1), 'G20');
 });
 
 test('the tip radius is added probing toward + and taken off probing toward -, per corner', () => {

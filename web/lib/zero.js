@@ -87,17 +87,26 @@ const axisProbe = (axis, dir, probe) => {
 };
 
 // The lines the Probe button sends for `command` (a ZERO_COMMANDS entry) from
-// probe.direction's corner. -> { lines } or { reason }.
-export const zeroBlock = (probe, { axes }) => {
+// probe.direction's corner. restoreUnits: 'none' | 'G20' (when an earlier
+// aborted block left a G20 machine in G21, restore G20 unconditionally instead
+// of re-saving the stuck G21). -> { lines } or { reason }.
+export const zeroBlock = (probe, { axes }, { restoreUnits = 'none' } = {}) => {
     const problems = Object.entries(zeroProblems(probe));
     if (problems.length) {
         const [key, message] = problems[0];
         return { reason: `Zero setting ${ZERO_LABELS[key]}: ${message}` };
     }
     const [dx, dy] = probeDirections(Number(probe.direction));
-    const lines = ['#<_probe_metric>=#<_metric>', 'G21 G94'];
+    const firstDir = axes[0] === 'X' ? dx : dy;
+    const lines = restoreUnits === 'G20' ? ['G21 G94'] : ['#<_probe_metric>=#<_metric>', 'G21 G94'];
+    // interlock: ALARM 5 if active WCS is outside G54-G59 (e.g. G59.3, where the setter reference lives)
+    lines.push(
+        'o100 if [[#5220 LT 1] OR [#5220 GT 6]]',
+        `G91 G38.2 ${axes[0]}${n(-firstDir * 0.1)} F10`,
+        'o100 endif',
+    );
     if (axes.length === 1) {
-        lines.push(...axisProbe(axes[0], axes[0] === 'X' ? dx : dy, probe));
+        lines.push(...axisProbe(axes[0], firstDir, probe));
     } else {
         // X from beside the corner, then around it for Y
         const adjust = probe.xyRetract3D + probe.retractionDistance + probe.effectiveTipDiameter / 2;
@@ -110,6 +119,6 @@ export const zeroBlock = (probe, { axes }) => {
             ...axisProbe('Y', dy, probe),
         );
     }
-    lines.push('G90 G0', 'G[20 + #<_probe_metric>]');
+    lines.push('G90 G0', restoreUnits === 'G20' ? 'G20' : 'G[20 + #<_probe_metric>]');
     return { lines };
 };

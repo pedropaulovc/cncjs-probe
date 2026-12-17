@@ -198,7 +198,7 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
     <div>
       <p class="lbl">Setup <span id="tc-setter-check" data-state="unverified"></span></p>
       <p id="tc-policy" data-state="unread" title="CNCjs's Tool Change Policy, as read back from CNCjs. The widget sets it to Ignore M6 commands on joining or reopening a port and when a program runs; Resume program stays locked while it reads anything else."></p>
-      <p class="text-muted" id="tc-lock" style="margin:0 0 4px;font-size:12px">Run the Setter press test first: the buttons that search for the setter stay off until it passes (kept until the controller resets, re-homes, or fails a probe).</p>
+      <p class="text-muted" id="tc-lock" style="margin:0 0 4px;font-size:12px">Run the Setter press test first: the buttons that search for the setter stay off until it passes (kept until the controller resets, re-homes, or fails a setter search).</p>
       <div class="steps">
         <button type="button" class="btn btn-default" data-tc="pressTest" title="Daily, before the first tool measurement. Z goes to machine -12 at the current XY, then creeps up until you press the setter plunger. Changes no offsets.">Setter press test</button>
         <button type="button" class="btn btn-default" data-tc="zeroReference" title="With the 3D probe only, 3-8 mm above the stock: tap the stylus, then it sets work Z0 on the stock and stores the setter reference. A cutter would plunge into the stock.">Z zero + setter reference (3D probe only)</button>
