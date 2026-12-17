@@ -788,8 +788,8 @@ function zeroRoutineSent() {
     ui.m6 = m6After(ui.m6, { type: 'interrupted' });
     ui.reference = emptyReference();
     ui.tcResult = null;
-    // re-read $# once the Zero routine finishes or aborts and Tool change mode is shown
-    ui.autoRead = 'due';
+    // re-read $# once a fresh Idle controller:state arrives after an abort (or immediately on clean finish)
+    ui.autoRead = 'after-idle';
 }
 
 // CNCjs's feeder writes its last line and, on that line's ack, clears `pending`
@@ -958,6 +958,7 @@ function finishToolChangeStep() {
     // every motion/probing block and Status finished cleanly, so G20 (if needed) was restored
     ui.restoreUnits = 'none';
     if (action === 'zero') {
+        ui.autoRead = 'due';
         say('Probing finished: work zero updated.', 'success');
         return;
     }
@@ -1181,6 +1182,7 @@ function onCncjs(name, ...args) {
     }
     if (name === 'controller:state') {
         followToolChangeBlock({ type: 'state', activeState: machine.activeState });
+        if (ui.autoRead === 'after-idle' && ui.tcAction === 'none' && machine.activeState === 'Idle') ui.autoRead = 'due';
         followRestingTouch();
     }
     if (name === 'serialport:write') {

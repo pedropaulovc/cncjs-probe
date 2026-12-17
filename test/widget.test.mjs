@@ -1571,7 +1571,7 @@ test('embedded in CNCjs, an unreadable Tool Change Policy keeps Resume program l
 
 test('embedded in CNCjs, Zero replaces Initiated probing cycle with a success message on completion and re-reads $# after an abort', async () => {
     const page = await toolChangeSetup({ offsets: OFFSETS });
-    const { ctx, w, fire, emitted, errors, feeder, start, reply, button } = page;
+    const { ctx, w, fire, errors, feeder, start, reply, button } = page;
     try {
         // Switch to Zero mode and run X Touch to completion
         await button('Zero').click();
@@ -1587,20 +1587,32 @@ test('embedded in CNCjs, Zero replaces Initiated probing cycle with a success me
         assert.equal(await w.locator('#message').innerText(), 'Probing finished: work zero updated.');
         assert.match(await w.locator('#message').getAttribute('class'), /\balert-success\b/);
 
-        // Start a second Zero routine and abort it with ALARM:5; switching back to Tool change must still auto-read $#
+        // Consume the post-Zero $# auto-read so ui.autoRead returns to 'done' before testing abort recovery
+        await button('Tool change').click();
+        await feeder.take();
+        assert.deepEqual(feeder.lines(), ['$#']);
+        await feeder.step({ replies: OFFSETS });
+        await reply(IDLE_REPORT);
+
+        // Start a second Zero routine, switch to Tool change while it runs, and abort with ALARM:5 while activeState is still stale Idle
+        await button('Zero').click();
         await button('Probe').click();
         await fire('controller:state', 'Grbl', grblState({ pinState: 'P' }));
         await fire('controller:state', 'Grbl', grblState());
         await start('Start probe');
+        await button('Tool change').click();
+        const beforeAbort = (await sentBlocks(page)).length;
         await feeder.step();
         await reply('ALARM:5');
-        await fire('controller:state', 'Grbl', grblState({ activeState: 'Alarm' }));
+        // Must NOT fire $# synchronously into the alarmed controller or overwrite the Zero abort warning
+        assert.equal((await sentBlocks(page)).length, beforeAbort, 'must not auto-read $# on stale Idle during abort');
         assert.match(await w.locator('#message').innerText(), /Zero probe did not finish/);
-        const before = (await emitted()).length;
+        await fire('controller:state', 'Grbl', grblState({ activeState: 'Alarm' }));
+        assert.equal((await sentBlocks(page)).length, beforeAbort);
+        // Once unlocked and confirmed Idle via controller:state, $# auto-reads
         await fire('controller:state', 'Grbl', grblState({ activeState: 'Idle' }));
-        await button('Tool change').click();
-        const sent = (await emitted()).slice(before).filter((e) => e[0] === 'command' && e[2] === 'gcode');
-        assert.equal(sent.some((e) => Array.isArray(e[3]) && e[3].includes('$#')), true, 'aborted Zero routine must re-arm $# auto-read');
+        const afterIdle = (await sentBlocks(page)).slice(beforeAbort);
+        assert.equal(afterIdle.some((lines) => lines.includes('$#')), true, 'aborted Zero routine must auto-read $# once Idle is confirmed');
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();

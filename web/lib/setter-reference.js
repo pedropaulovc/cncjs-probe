@@ -121,13 +121,14 @@ export const parseDebugValue = (line) => {
 // `$` commands (such as non-modal `$J=G91 G20` jogs or `$N0=G20`), comments `(...)`/`;...`,
 // and lines that also contain G21.
 export const isManualG20 = (line) => {
-    const cleaned = String(line ?? '')
-        .replace(/\([^)]*\)/g, '')
-        .replace(/;[^\r\n]*/g, '')
-        .trim();
-    if (!cleaned || cleaned.startsWith('$')) return false;
-    if (/(^|[^A-Z])G0*21(?![0-9.])/i.test(cleaned)) return false;
-    return /(^|[^A-Z])G0*20(?![0-9.])/i.test(cleaned);
+    const code = String(line ?? '')
+        .split(/\r?\n/)
+        .map((part) => part.replace(/\([^)\r\n]*\)|;[^\r\n]*/g, '').trim())
+        .filter((part) => part && !part.startsWith('$'))
+        .join('\n');
+    if (!code) return false;
+    if (/(^|[^A-Z])G0*21(?![0-9.])/i.test(code)) return false;
+    return /(^|[^A-Z])G0*20(?![0-9.])/i.test(code);
 };
 
 // The blocks each action sends. restoreUnits: 'none' | 'G20' (when an earlier
