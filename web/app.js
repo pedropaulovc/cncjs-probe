@@ -788,6 +788,8 @@ function zeroRoutineSent() {
     ui.m6 = m6After(ui.m6, { type: 'interrupted' });
     ui.reference = emptyReference();
     ui.tcResult = null;
+    // re-read $# once the Zero routine finishes or aborts and Tool change mode is shown
+    ui.autoRead = 'due';
 }
 
 // CNCjs's feeder writes its last line and, on that line's ack, clears `pending`
@@ -956,8 +958,7 @@ function finishToolChangeStep() {
     // every motion/probing block and Status finished cleanly, so G20 (if needed) was restored
     ui.restoreUnits = 'none';
     if (action === 'zero') {
-        // read $# again once the Zero routine has finished
-        ui.autoRead = 'due';
+        say('Probing finished: work zero updated.', 'success');
         return;
     }
     ui.tcDone = action;

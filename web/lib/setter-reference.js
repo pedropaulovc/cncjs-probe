@@ -122,8 +122,8 @@ export const parseDebugValue = (line) => {
 // and lines that also contain G21.
 export const isManualG20 = (line) => {
     const cleaned = String(line ?? '')
-        .replace(/;.*$/g, '')
         .replace(/\([^)]*\)/g, '')
+        .replace(/;[^\r\n]*/g, '')
         .trim();
     if (!cleaned || cleaned.startsWith('$')) return false;
     if (/(^|[^A-Z])G0*21(?![0-9.])/i.test(cleaned)) return false;

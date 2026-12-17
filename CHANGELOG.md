@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-16
+
+- **Zero completion message.** When a Zero probing routine finishes cleanly,
+  the status banner now updates from `Initiated probing cycle` to
+  `Probing finished: work zero updated.` (green success alert) instead of
+  staying stuck on `Initiated probing cycle`.
+- **Re-read `$#` after an aborted Zero routine.** Re-arm `$#` auto-read when a
+  Zero routine starts so an aborted Zero routine still refreshes the Reference
+  panel when returning to Tool change mode.
+- **Fix `isManualG20` comment stripping.** Strip `(...)` comments before
+  `;...` comments (up to line break) so lines like `(note; ok) G20` and
+  multi-line `; G20\n...` are parsed accurately.
+
 ## [0.2.2] - 2026-12-16
 
 - **Preserve `G20`/`G21` modal units across every button.** Every Tool change
