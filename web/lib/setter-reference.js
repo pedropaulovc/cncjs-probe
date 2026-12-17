@@ -1,16 +1,17 @@
 // Tool change mode: the setter-reference workflow, kept apart from the page so it
 // can be tested without a browser.
 //
-// Work Z0 lives in G54 Z. The setter reference R = setter trigger - G54 Z lives in
-// G59.3 Z, with a copy of G54 Z in G59.3 X and G59.3 Y = 1 marking that a
-// reference was stored. Measuring a new tool sets G54 Z = setter trigger - R. The
-// safety logic stays in the controller's G-code: the o-word interlock in Measure,
-// the trigger height latched in #5063, and the tap gate, a slow G38.2 creep up
-// that ends in ALARM 5 unless the probe or setter is touched (CNCjs polls status
-// about every 250 ms, so the page could miss a quick tap).
-//
-// With the default settings every block equals one of the macros validated on
-// the machine (test/fixtures/setter-macros), comments removed.
+// Work Z0 lives in the active work coordinate system (G54-G59; #5220 is 1-6 and
+// its Z offset is #[5203 + #5220 * 20]). The setter reference R = setter trigger
+// - work Z0 lives in G59.3 Z, with a copy of work Z0 in G59.3 X and G59.3 Y set
+// to #5220 (1-6) marking which WCS the reference belongs to. Measuring a new tool
+// sets the active WCS Z = setter trigger - R (G10 L2 P0). Every motion block
+// saves the controller's unit mode (#<_metric>) before switching to G21 and
+// restores G20/G21 at the end. The safety logic stays in the controller's G-code:
+// the o-word interlock in Measure, the trigger height latched in #5063, and the
+// tap gate, a slow G38.2 creep up that ends in ALARM 5 unless the probe or setter
+// is touched (CNCjs polls status about every 250 ms, so the page could miss a
+// quick tap).
 
 // Machine-coordinate mm and mm/min.
 export const DEFAULT_TOOL_CHANGE = Object.freeze({
@@ -85,6 +86,14 @@ export const tapGateLine = (lines) => lines.findIndex((line) => /^G91 G38\.2 Z\d
 // Index of a block's setter search (a relative G38.2 down from the swap Z), or -1.
 export const setterSearchLine = (lines) => lines.findIndex((line) => /^G91 G38\.2 Z-/.test(line));
 
+export const WCS_NAMES = Object.freeze(['G54', 'G55', 'G56', 'G57', 'G58', 'G59']);
+
+// Controller-side save/restore of G20/G21 and active WCS Z parameter lookup.
+const SAVE_UNITS = '#<_probe_metric>=#<_metric>';
+const RESTORE_UNITS = 'G[20 + #<_probe_metric>]';
+// #5220 is 1..6 for G54..G59; WCS offsets are 20 apart (#5223, #5243, ..., #5323).
+const ACTIVE_WCS_Z = '#[5203 + #5220 * 20]';
+
 // The blocks each action sends. -> { blocks: { [action]: lines } } or { reason }.
 export const toolChangeBlocks = (tc, zTravel = DEFAULT_Z_TRAVEL) => {
     const problems = Object.entries(toolChangeProblems(tc, zTravel));
@@ -97,31 +106,31 @@ export const toolChangeBlocks = (tc, zTravel = DEFAULT_Z_TRAVEL) => {
     const slowTouch = [`G0 Z${n(tc.backOff)}`, `G38.2 Z-${n(SLOW_TOUCH)} F${n(tc.slowFeed)}`];
     // relative from swapZ; #5063 latches the slow trigger height
     const setterTouch = [`G91 G38.2 Z-${n(tc.setterSearch)} F${n(tc.setterFeed)}`, ...slowTouch, 'G90'];
-    const storeReference = 'G10 L2 P9 X[#5223] Y1 Z[#5063 - #5223]';
+    const storeReference = `G10 L2 P9 X${ACTIVE_WCS_Z} Y#5220 Z[#5063 - ${ACTIVE_WCS_Z}]`;
     const tapGate = `G91 G38.2 Z${n(tc.tapGate)} F${n(tc.tapGateFeed)}`;
     return {
         blocks: {
-            pressTest: ['M5', 'G21 G94 G90 G49', `G53 G0 Z${n(PRESS_TEST_Z)}`, tapGate, 'G90 G0'],
+            pressTest: ['M5', SAVE_UNITS, 'G21 G94 G90 G49', `G53 G0 Z${n(PRESS_TEST_Z)}`, tapGate, 'G90 G0', RESTORE_UNITS],
             zeroReference: [
-                'M5', 'G21 G94 G90 G49 G54',
+                'M5', SAVE_UNITS, 'G21 G94 G90 G49',
                 tapGate, 'G4 P2',
                 `G38.2 Z-${n(tc.stockSearch)} F${n(tc.stockFeed)}`, ...slowTouch, 'G90',
-                'G10 L2 P1 Z[#5063]',
+                'G10 L2 P0 Z[#5063]',
                 ...overSetter, ...setterTouch,
-                storeReference, travel, '$#',
+                storeReference, travel, RESTORE_UNITS, '$#',
             ],
-            reference: ['M5', 'G21 G94 G90 G49 G54', ...overSetter, ...setterTouch, storeReference, travel, '$#'],
-            go: ['M5', 'G21 G94 G90 G49', ...overSetter],
+            reference: ['M5', SAVE_UNITS, 'G21 G94 G90 G49', ...overSetter, ...setterTouch, storeReference, travel, RESTORE_UNITS, '$#'],
+            go: ['M5', SAVE_UNITS, 'G21 G94 G90 G49', ...overSetter, RESTORE_UNITS],
             measure: [
-                'M5', 'G21 G94 G90 G49 G54', travel,
-                // interlock: ALARM 5 when G54 Z changed since the reference, or none was stored
-                'o100 if [[#5381 NE #5223] OR [#5382 NE 1]]', 'G91 G38.2 Z0.1 F10', 'o100 endif', 'G90',
+                'M5', SAVE_UNITS, 'G21 G94 G90 G49', travel,
+                // interlock: ALARM 5 when active WCS Z changed since the reference, or reference is missing / for another WCS
+                `o100 if [[#5381 NE ${ACTIVE_WCS_Z}] OR [#5382 NE #5220]]`, 'G91 G38.2 Z0.1 F10', 'o100 endif', 'G90',
                 ...overSetter.slice(1), ...setterTouch,
-                'G10 L2 P1 Z[#5063 - #5383]', 'G10 L2 P9 X[#5223]', travel, '$#',
+                'G10 L2 P0 Z[#5063 - #5383]', `G10 L2 P9 X${ACTIVE_WCS_Z}`, travel, RESTORE_UNITS, '$#',
             ],
-            check: ['M5', 'G21 G94 G90 G49', ...overSetter, ...setterTouch.slice(0, -1), ...slowTouch, ...slowTouch, 'G90', travel],
-            // no $G: CNCjs hides its ok and the feeder would wait forever
-            status: ['G21 G94 G90 G49', 'G0', '$/probe', '$#'],
+            check: ['M5', SAVE_UNITS, 'G21 G94 G90 G49', ...overSetter, ...setterTouch.slice(0, -1), ...slowTouch, ...slowTouch, 'G90', travel, RESTORE_UNITS],
+            // no $G: CNCjs hides its ok and the feeder would wait forever; no G21 so units stay untouched
+            status: ['G94 G90 G49', 'G0', '$/probe', '$#'],
         },
     };
 };
@@ -167,6 +176,7 @@ export const sentBlock = (marker, lines) => ({ marker, lines, written: 0, phase:
 
 // A raw Grbl status report, `<Idle|MPos:…>` (1.1) or `<Idle,MPos:…>` (0.9) -> its state.
 const STATUS_REPORT = /^<([A-Za-z]+)[|,:>]/;
+export const statusReportState = (line) => STATUS_REPORT.exec(String(line ?? '').trim())?.[1] ?? null;
 
 // event: { type: 'write', context } for serialport:write; { type: 'read', line } for
 // serialport:read; { type: 'state', activeState } for controller:state.
@@ -192,9 +202,9 @@ export const blockAfter = (block, event) => {
 
 // ---------- the controller's $# reply ----------
 
-// Grbl reports `[G54:x,y,z]`, `[G59.3:x,y,z]` and `[TLO:z]` (FluidNC: `[TLO:x,y,z]`),
-// in report units ($13). -> { name, values } or null for any other line.
-const OFFSET_LINE = /^\[(G54|G59\.3|TLO):([^\]]+)\]$/;
+// Grbl reports `[G54:x,y,z]`..`[G59:x,y,z]`, `[G59.3:x,y,z]` and `[TLO:z]`
+// (FluidNC: `[TLO:x,y,z]`), in report units ($13). -> { name, values } or null.
+const OFFSET_LINE = /^\[(G5[4-9]|G59\.3|TLO):([^\]]+)\]$/;
 export const parseOffsetLine = (line) => {
     const match = OFFSET_LINE.exec(String(line).trim());
     if (!match) return null;
@@ -203,36 +213,71 @@ export const parseOffsetLine = (line) => {
     return { name: match[1], values };
 };
 
-// What the last $# said, in mm. g54/g593: [x, y, z] | null; tlo: number[] | null;
-// reads counts the G59.3 lines seen, so a step can tell a reading came after it.
-export const emptyReference = () => ({ g54: null, g593: null, tlo: null, reads: 0 });
+// Grbl/FluidNC probe report: `[PRB:x,y,z:1]` (succeeded) or `[PRB:0,0,0:0]`
+// (re-zeroed on reboot or after a failed probe). -> { values, result } or null.
+const PROBE_LINE = /^\[PRB:([^\]:]+):([01])\]$/;
+export const parseProbeLine = (line) => {
+    const match = PROBE_LINE.exec(String(line).trim());
+    if (!match) return null;
+    const values = match[1].split(',').map((v) => (v.trim() === '' ? NaN : Number(v)));
+    if (!values.every(Number.isFinite)) return null;
+    return { values, result: match[2] === '1' ? 'succeeded' : 'failed' };
+};
 
-const REFERENCE_KEYS = { G54: 'g54', 'G59.3': 'g593', TLO: 'tlo' };
+// What the last $# said, in mm. wcs: { G54..G59: [x, y, z] }; g593: [x, y, z] | null;
+// tlo: number[] | null; prb: { values, result } | null; reads counts the G59.3
+// lines seen, so a step can tell a reading came after it.
+export const emptyReference = () => ({ wcs: {}, g593: null, tlo: null, prb: null, reads: 0 });
+
 // -> the reference after one controller line (the same object when it is not a
 // $# line). mmPerUnit is 25.4 when the controller reports inches ($13=1).
 export const referenceAfter = (reference, line, mmPerUnit = 1) => {
     const parsed = parseOffsetLine(line);
-    if (!parsed) return reference;
-    const next = { ...reference, [REFERENCE_KEYS[parsed.name]]: parsed.values.map((v) => v * mmPerUnit) };
-    if (parsed.name === 'G59.3') next.reads = reference.reads + 1;
-    return next;
+    if (parsed) {
+        const scaled = parsed.values.map((v) => v * mmPerUnit);
+        if (WCS_NAMES.includes(parsed.name)) return { ...reference, wcs: { ...reference.wcs, [parsed.name]: scaled } };
+        if (parsed.name === 'G59.3') return { ...reference, g593: scaled, reads: reference.reads + 1 };
+        return { ...reference, tlo: scaled };
+    }
+    const probe = parseProbeLine(line);
+    if (probe) return { ...reference, prb: { values: probe.values.map((v) => v * mmPerUnit), result: probe.result } };
+    return reference;
 };
 
 const sameAt3 = (a, b) => Number(a.toFixed(3)) === Number(b.toFixed(3));
 
 export const REFERENCE_OK = 'ok';
 export const REFERENCE_STALE = 'stale';
+export const REFERENCE_WRONG_WCS = 'wrong-wcs';
 export const REFERENCE_MISSING = 'missing';
 export const REFERENCE_UNKNOWN = 'unknown';
 
-// -> 'unknown' (not read yet) | 'missing' (G59.3 Y is not 1) |
-// 'stale' (G59.3 X is not G54 Z, to 3 decimals) | 'ok'
-export const referenceState = (reference) => {
-    const { g54, g593 } = reference;
-    if (!g54 || !g593 || g54.length < 3 || g593.length < 3) return REFERENCE_UNKNOWN;
-    // an inch report rounds Y1 to 0.0394 in, 1.0008 mm
-    if (Math.abs(g593[1] - 1) >= 0.005) return REFERENCE_MISSING;
-    if (!sameAt3(g593[0], g54[2])) return REFERENCE_STALE;
+// Which WCS (G54..G59) the stored reference belongs to (G59.3 Y = 1..6), or null.
+export const referenceWcs = (reference) => {
+    const { g593 } = reference;
+    if (!g593 || g593.length < 3) return null;
+    const index = Math.round(g593[1]);
+    // an inch report rounds Y=1..6 mm to 0.0394..0.2362 in, within 0.005 mm after scaling
+    if (index < 1 || index > WCS_NAMES.length || Math.abs(g593[1] - index) >= 0.005) return null;
+    return WCS_NAMES[index - 1];
+};
+
+// -> 'unknown' (not read yet) | 'missing' (G59.3 Y is not 1..6) |
+// 'wrong-wcs' (stored for a different WCS than activeWcs) |
+// 'stale' (G59.3 X is not active WCS Z, to 3 decimals) | 'ok'
+export const referenceState = (reference, activeWcs) => {
+    const { wcs, g593 } = reference;
+    if (!g593 || g593.length < 3) return REFERENCE_UNKNOWN;
+    const storedWcs = referenceWcs(reference);
+    if (!storedWcs) {
+        const targetWcs = WCS_NAMES.includes(activeWcs) ? activeWcs : 'G54';
+        const target = wcs[targetWcs];
+        return target && target.length >= 3 ? REFERENCE_MISSING : REFERENCE_UNKNOWN;
+    }
+    if (WCS_NAMES.includes(activeWcs) && storedWcs !== activeWcs) return REFERENCE_WRONG_WCS;
+    const target = wcs[storedWcs];
+    if (!target || target.length < 3) return REFERENCE_UNKNOWN;
+    if (!sameAt3(g593[0], target[2])) return REFERENCE_STALE;
     return REFERENCE_OK;
 };
 

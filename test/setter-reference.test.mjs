@@ -17,11 +17,14 @@ import {
     m6After,
     m6PauseOf,
     parseOffsetLine,
+    parseProbeLine,
     referenceAfter,
     referenceState,
+    referenceWcs,
     blockAfter,
     sentBlock,
     setterSearchLine,
+    statusReportState,
     tapGateLine,
     tapGateSeconds,
     toolChangeBlocks,
@@ -46,12 +49,60 @@ const macro = async (file) => (await readFile(new URL(`./fixtures/setter-macros/
     .map((line) => line.replace(/\([^)]*\)/g, '').trim())
     .filter(Boolean);
 
-test('with the default settings every block is its validated macro, comments removed', async () => {
+// Transforms one of the original G54/G21-only fixture macros into its current
+// active-WCS, unit-preserving block so we verify the motion core stays aligned.
+const expectedFromFixture = (action, lines) => {
+    if (action === 'status') return lines.map((line) => (line === 'G21 G94 G90 G49' ? 'G94 G90 G49' : line));
+    const out = [];
+    for (const line of lines) {
+        if (line === 'G21 G94 G90 G49' || line === 'G21 G94 G90 G49 G54') {
+            out.push('#<_probe_metric>=#<_metric>', 'G21 G94 G90 G49');
+            continue;
+        }
+        if (line === 'G10 L2 P1 Z[#5063]') {
+            out.push('G10 L2 P0 Z[#5063]');
+            continue;
+        }
+        if (line === 'G10 L2 P1 Z[#5063 - #5383]') {
+            out.push('G10 L2 P0 Z[#5063 - #5383]');
+            continue;
+        }
+        if (line === 'G10 L2 P9 X[#5223]') {
+            out.push('G10 L2 P9 X#[5203 + #5220 * 20]');
+            continue;
+        }
+        if (line === 'G10 L2 P9 X[#5223] Y1 Z[#5063 - #5223]') {
+            out.push('G10 L2 P9 X#[5203 + #5220 * 20] Y#5220 Z[#5063 - #[5203 + #5220 * 20]]');
+            continue;
+        }
+        if (line === 'o100 if [[#5381 NE #5223] OR [#5382 NE 1]]') {
+            out.push('o100 if [[#5381 NE #[5203 + #5220 * 20]] OR [#5382 NE #5220]]');
+            continue;
+        }
+        if (line === '$#') {
+            out.push('G[20 + #<_probe_metric>]', '$#');
+            continue;
+        }
+        out.push(line);
+    }
+    if (lines.at(-1) !== '$#') out.push('G[20 + #<_probe_metric>]');
+    return out;
+};
+
+test('with the default settings every block matches its validated core, preserving units and active WCS', async () => {
     const { blocks, reason } = toolChangeBlocks(defaultSettings().toolChange);
     assert.equal(reason, undefined);
     assert.deepEqual(Object.keys(blocks).sort(), Object.keys(MACROS).sort());
     for (const [action, file] of Object.entries(MACROS)) {
-        assert.deepEqual(blocks[action], await macro(file), file);
+        assert.deepEqual(blocks[action], expectedFromFixture(action, await macro(file)), file);
+        // no block hardcodes G54 or P1
+        for (const line of blocks[action]) assert.doesNotMatch(line, /\b(G54|P1)\b/, `${action}: ${line}`);
+    }
+    // Status leaves G20/G21 alone; every motion block saves and restores units
+    assert.equal(blocks.status.some((l) => /G2[01]/.test(l)), false);
+    for (const action of ['pressTest', 'zeroReference', 'reference', 'go', 'measure', 'check']) {
+        assert.equal(blocks[action][1], '#<_probe_metric>=#<_metric>', action);
+        assert.ok(blocks[action].includes('G[20 + #<_probe_metric>]'), action);
     }
 });
 
@@ -70,46 +121,72 @@ test('CNCjs\'s feeder passes every line through translate-expression unchanged',
 test('positions are written with at most 3 decimals and no -0', () => {
     const { blocks } = toolChangeBlocks({ ...DEFAULT_TOOL_CHANGE, setterX: -12.34567, setterY: -0.0001, swapZ: -60.5 });
     assert.ok(blocks.go.includes('G53 G0 X-12.346 Y0'), blocks.go.join('\n'));
-    assert.equal(blocks.go.at(-1), 'G53 G0 Z-60.5');
+    assert.equal(blocks.go.at(-2), 'G53 G0 Z-60.5');
+    assert.equal(blocks.go.at(-1), 'G[20 + #<_probe_metric>]');
 });
 
-test('$# lines: G54, G59.3 and TLO are read, anything else is not', () => {
+test('$# lines: G54-G59, G59.3, TLO and PRB are read, anything else is not', () => {
     assert.deepEqual(parseOffsetLine('[G54:0.000,0.000,-180.594]'), { name: 'G54', values: [0, 0, -180.594] });
+    assert.deepEqual(parseOffsetLine('[G55:1.000,2.000,-120.000]'), { name: 'G55', values: [1, 2, -120] });
+    assert.deepEqual(parseOffsetLine('[G59:1,2,3]'), { name: 'G59', values: [1, 2, 3] });
     assert.deepEqual(parseOffsetLine(' [G59.3:-180.594,1.000,-30.644]\r'), { name: 'G59.3', values: [-180.594, 1, -30.644] });
     assert.deepEqual(parseOffsetLine('[TLO:0.000]'), { name: 'TLO', values: [0] });
     assert.deepEqual(parseOffsetLine('[TLO:0.000,0.000,0.000]'), { name: 'TLO', values: [0, 0, 0] });
-    for (const line of ['[G55:0.000,0.000,0.000]', '[G59:1,2,3]', '[PRB:-531.006,-150.781,-211.238:1]', '[G54:0.000,,1.000]', '[G54:a,b,c]', 'ok', '[MSG:G54]']) {
+    assert.deepEqual(parseProbeLine('[PRB:-531.006,-150.781,-211.238:1]'), { values: [-531.006, -150.781, -211.238], result: 'succeeded' });
+    assert.deepEqual(parseProbeLine('[PRB:0.000,0.000,0.000:0]'), { values: [0, 0, 0], result: 'failed' });
+    for (const line of ['[G28:0,0,0]', '[PRB:-531.006,-150.781,-211.238:1]', '[G54:0.000,,1.000]', '[G54:a,b,c]', 'ok', '[MSG:G54]']) {
         assert.equal(parseOffsetLine(line), null, line);
+    }
+    for (const line of ['[G54:0,0,0]', '[PRB:0,0,0:2]', '[PRB:a,0,0:1]', 'ok']) {
+        assert.equal(parseProbeLine(line), null, line);
     }
 });
 
 const read = (...lines) => lines.reduce((reference, line) => referenceAfter(reference, line), emptyReference());
 
-test('reference state: unknown until read, then missing, stale or ok', () => {
+test('reference state: unknown until read, then missing, wrong-wcs, stale or ok', () => {
     assert.equal(referenceState(emptyReference()), 'unknown');
     assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]')), 'unknown');
     assert.equal(referenceState(read('[G59.3:-180.594,1.000,-30.644]')), 'unknown');
-    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]')), 'ok');
-    // never stored, or cleared
-    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]', '[G59.3:0.000,0.000,0.000]')), 'missing');
-    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,2.000,-30.644]')), 'missing');
+    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]'), 'G54'), 'ok');
+    // active WCS G55 with a G55 reference (G59.3 Y = 2)
+    const g55 = read('[G54:0.000,0.000,-180.594]', '[G55:0.000,0.000,-120.250]', '[G59.3:-120.250,2.000,-30.644]');
+    assert.equal(referenceWcs(g55), 'G55');
+    assert.equal(referenceState(g55, 'G55'), 'ok');
+    assert.equal(referenceState(g55, 'G54'), 'wrong-wcs');
+    // never stored, or cleared / out of 1..6 range
+    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]', '[G59.3:0.000,0.000,0.000]'), 'G54'), 'missing');
+    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,7.000,-30.644]'), 'G54'), 'missing');
     // work Z0 moved by the Axes widget, the pendant or another probe routine
-    assert.equal(referenceState(read('[G54:0.000,0.000,-180.593]', '[G59.3:-180.594,1.000,-30.644]')), 'stale');
+    assert.equal(referenceState(read('[G54:0.000,0.000,-180.593]', '[G59.3:-180.594,1.000,-30.644]'), 'G54'), 'stale');
     // compared at 3 decimals
-    assert.equal(referenceState(read('[G54:0.000,0.000,-180.5940]', '[G59.3:-180.594,1.000,-30.644]')), 'ok');
+    assert.equal(referenceState(read('[G54:0.000,0.000,-180.5940]', '[G59.3:-180.594,1.000,-30.644]'), 'G54'), 'ok');
     // a setter level with the stock top is a valid reference
     const flush = read('[G54:0.000,0.000,-0.000]', '[G59.3:0.000,1.000,0.000]');
-    assert.equal(referenceState(flush), 'ok');
+    assert.equal(referenceState(flush, 'G54'), 'ok');
     assert.equal(flush.g593[2], 0);
     // the latest line wins: a new G54 after a measure
-    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]', '[G54:0.000,0.000,-165.500]')), 'stale');
+    assert.equal(referenceState(read('[G54:0.000,0.000,-180.594]', '[G59.3:-180.594,1.000,-30.644]', '[G54:0.000,0.000,-165.500]'), 'G54'), 'stale');
 });
 
-test('reference read in inches ($13=1) is kept in mm', () => {
-    const reference = ['[G54:0.0000,0.0000,-7.1100]', '[G59.3:-7.1100,0.0394,-1.2065]']
+test('reference read in inches ($13=1) is kept in mm across G54-G59', () => {
+    const g54 = ['[G54:0.0000,0.0000,-7.1100]', '[G59.3:-7.1100,0.0394,-1.2065]']
         .reduce((r, line) => referenceAfter(r, line, 25.4), emptyReference());
-    assert.equal(referenceState(reference), 'ok');
-    assert.equal(reference.g593[2].toFixed(3), '-30.645');
+    assert.equal(referenceWcs(g54), 'G54');
+    assert.equal(referenceState(g54, 'G54'), 'ok');
+    assert.equal(g54.g593[2].toFixed(3), '-30.645');
+    // G55 stores Y=2 mm, reported as 0.0787 in -> 1.99898 mm
+    const g55 = ['[G55:0.0000,0.0000,-4.7343]', '[G59.3:-4.7343,0.0787,-1.2065]']
+        .reduce((r, line) => referenceAfter(r, line, 25.4), emptyReference());
+    assert.equal(referenceWcs(g55), 'G55');
+    assert.equal(referenceState(g55, 'G55'), 'ok');
+    assert.equal(referenceState(g55, 'G54'), 'wrong-wcs');
+});
+
+test('statusReportState reads raw Grbl status lines including Home', () => {
+    assert.equal(statusReportState('<Home|MPos:0,0,0>'), 'Home');
+    assert.equal(statusReportState('<Idle,MPos:0,0,0>'), 'Idle');
+    assert.equal(statusReportState('ok'), null);
 });
 
 test('each $# reply counts as a new reading', () => {
@@ -238,20 +315,20 @@ test('the tap gate wait follows its distance and feed', () => {
     assert.equal(tapGateSeconds(DEFAULT_TOOL_CHANGE), 30);
     assert.equal(tapGateSeconds({ ...DEFAULT_TOOL_CHANGE, tapGate: 4, tapGateFeed: 12 }), 20);
     const { blocks } = toolChangeBlocks(DEFAULT_TOOL_CHANGE);
-    assert.equal(tapGateLine(blocks.pressTest), 3);
-    assert.equal(tapGateLine(blocks.zeroReference), 2);
+    assert.equal(tapGateLine(blocks.pressTest), 4);
+    assert.equal(tapGateLine(blocks.zeroReference), 3);
 });
 
 test('the setter search is the downward G91 search, not the stock search or a tap gate', () => {
     const { blocks } = toolChangeBlocks(DEFAULT_TOOL_CHANGE);
     // Z zero probes the stock (absolute G38.2 Z-20) before it searches for the setter
-    assert.equal(blocks.zeroReference[4], 'G38.2 Z-20 F150');
-    assert.equal(setterSearchLine(blocks.zeroReference), 12);
-    assert.equal(blocks.zeroReference[12], 'G91 G38.2 Z-265 F800');
+    assert.equal(blocks.zeroReference[5], 'G38.2 Z-20 F150');
+    assert.equal(setterSearchLine(blocks.zeroReference), 13);
+    assert.equal(blocks.zeroReference[13], 'G91 G38.2 Z-265 F800');
     // Measure's interlock (G91 G38.2 Z0.1) comes first and is not it
-    assert.equal(setterSearchLine(blocks.measure), 9);
+    assert.equal(setterSearchLine(blocks.measure), 10);
     assert.equal(setterSearchLine(blocks.reference), blocks.reference.indexOf('G91 G38.2 Z-265 F800'));
-    assert.equal(setterSearchLine(blocks.check), 5);
+    assert.equal(setterSearchLine(blocks.check), 6);
     // the press test's creep up and the blocks that move no probe search nothing
     for (const id of ['pressTest', 'go', 'status']) assert.equal(setterSearchLine(blocks[id]), -1, id);
 });

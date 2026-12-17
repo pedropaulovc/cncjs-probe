@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    SESSION_STORAGE_KEY,
     STORAGE_KEY,
     defaultSettings,
+    emptySession,
+    loadSession,
     loadSettings,
+    saveSession,
     saveSettings,
     selectedCommand,
     zeroRoutine,
@@ -69,12 +73,38 @@ test('a stored setting of the wrong type takes its default instead of breaking t
 
 test('the Probe button sends the selected routine from the selected corner', () => {
     const lines = (command, direction = 0) => zeroRoutine({ ...defaultSettings(), command, probe: { ...defaultSettings().probe, direction } }).lines;
-    assert.ok(lines('XY Touch').includes('G10 L2 P1 X[#5061 + 1.4515]'));
-    assert.ok(lines('XY Touch').includes('G10 L2 P1 Y[#5062 + 1.4515]'));
+    assert.ok(lines('XY Touch').includes('G10 L2 P0 X[#5061 + 1.4515]'));
+    assert.ok(lines('XY Touch').includes('G10 L2 P0 Y[#5062 + 1.4515]'));
     assert.equal(lines('X Touch').some((line) => line.includes('Y')), false);
     assert.equal(lines('Y Touch', 2).some((line) => line.includes('X')), false);
-    assert.ok(lines('Y Touch', 2).includes('G10 L2 P1 Y[#5062 - 1.4515]'));
+    assert.ok(lines('Y Touch', 2).includes('G10 L2 P0 Y[#5062 - 1.4515]'));
     // a command loadSettings did not check is XY
     assert.deepEqual(zeroRoutine({ ...defaultSettings(), command: 'Z Touch' }).lines, lines('XY Touch'));
     assert.match(zeroRoutine({ ...defaultSettings(), probe: { ...defaultSettings().probe, retractionDistance: 0 } }).reason, /^Zero setting Retraction:/);
+});
+
+test('session state persists per port and drops corrupt or cross-port entries', () => {
+    const storage = memoryStorage();
+    const session = {
+        setterCheck: 'passed',
+        m6: { state: 'measured', pause: { line: 120, msg: 'M6 T2' } },
+        tcResult: { wcs: 'G55', before: -180.5, after: -165.2 },
+    };
+    saveSession(storage, 'COM7', session);
+    assert.deepEqual(loadSession(storage, 'COM7'), session);
+    // another port starts clean
+    assert.deepEqual(loadSession(storage, 'COM8'), emptySession());
+    // no port never overwrites the stored port's session
+    saveSession(storage, null, emptySession());
+    assert.deepEqual(loadSession(storage, 'COM7'), session);
+    // invalid fields fall back to safe defaults; unnumbered M6 pauses are not restored
+    storage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
+        port: 'COM7',
+        setterCheck: 'bogus',
+        m6: { state: 'measured', pause: { line: null, msg: 'M6' } },
+        tcResult: { wcs: 'G99', before: -10, after: -12 },
+    }));
+    assert.deepEqual(loadSession(storage, 'COM7'), emptySession());
+    storage.setItem(SESSION_STORAGE_KEY, '{not json');
+    assert.deepEqual(loadSession(storage, 'COM7'), emptySession());
 });

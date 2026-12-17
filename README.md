@@ -40,26 +40,29 @@ taken as 356 mm.
 ## Tool change (setter reference)
 
 Measures each tool on a fixed toolsetter against a reference the controller
-keeps, so work Z0 follows the tool. Work Z0 lives in G54 Z. The setter
-reference R (setter trigger height minus G54 Z) lives in G59.3 Z, with a copy of
-G54 Z in G59.3 X and G59.3 Y = 1 once a reference is stored. Measuring a new tool
-sets G54 Z = setter trigger - R. It needs a controller with `#5063` (last probe
-Z), the G54 and G59.3 parameters (`#5223`, `#5381`-`#5383`) and o-word `if`, as
-FluidNC 4.x has, and runs the job in G54.
+keeps, so work Z0 follows the tool. Work Z0 lives in the active work coordinate
+system (`G54`–`G59`, `#5220` = 1–6). The setter reference R (setter trigger
+height minus active WCS Z) lives in `G59.3 Z`, with a copy of active WCS Z in
+`G59.3 X` and the active WCS number (`#5220`, 1–6) in `G59.3 Y`. Measuring a new
+tool sets the active WCS Z (`G10 L2 P0`) to `setter trigger - R`. It needs a
+controller with `#5063` (last probe Z), `#<_metric>`, `#5220`, the WCS and
+`G59.3` parameters (`#5223`–`#5323`, `#5381`–`#5383`) and o-word `if`, as
+FluidNC 4.x has.
 
-Each button sends one block through CNCjs's feeder. With the default settings
-the blocks are the CNCjs macros this mode replaces, validated on a FluidNC 4.1.1
-machine, with their comments removed:
+Each button sends one block through CNCjs's feeder. Motion and probing blocks
+save the controller's unit mode (`#<_probe_metric>=#<_metric>`), run in machine
+mm (`G21`), and restore `G20` or `G21` (`G[20 + #<_probe_metric>]`) at the end,
+leaving the active WCS untouched:
 
 | Button | What it does |
 | --- | --- |
 | Setter press test | Daily. Z goes to machine Z -12 at the current XY and creeps up until you press the setter plunger (ALARM 5 if it never triggers). Changes no offsets. |
-| Z zero + setter reference (3D probe only) | With the 3D probe 3-8 mm above the stock: tap the stylus (the tap gate), then it touches the stock, sets G54 Z, and touches the setter to store the reference. A cutter would plunge into the stock. |
+| Z zero + setter reference (3D probe only) | With the 3D probe 3-8 mm above the stock: tap the stylus (the tap gate), then it touches the stock, sets active WCS Z (`G10 L2 P0`), and touches the setter to store the reference. A cutter would plunge into the stock. |
 | Setter reference with current tool | After setting work Z0 some other way, with that same tool still in. |
 | Go to tool change | Spindle off, up to the travel Z, over the setter, down to the swap Z. |
-| Measure tool | Touches the setter and moves G54 Z by the length difference. The interlock stops it with ALARM 5 (after 0.1 mm up) when G54 Z changed since the reference, or no reference is stored. |
+| Measure tool | Touches the setter and moves active WCS Z (`G10 L2 P0`) by the length difference. The interlock stops it with ALARM 5 (after 0.1 mm up) when active WCS Z changed since the reference, the reference belongs to another WCS, or no reference is stored. |
 | Setter check | Three slow touches with the current tool; the PRB Z values in the console should agree within 0.01 mm. Changes no offsets. |
-| Status | No motion: restores `G21 G94 G90 G49`, cancels a probe motion mode and prints `$/probe` and `$#`. Run it after any alarm. |
+| Status | No motion: restores `G94 G90 G49`, cancels a probe motion mode and prints `$/probe` and `$#`. Leaves `G20`/`G21` and the active WCS unchanged. Run it after any alarm. |
 
 ### Setter lock
 
@@ -67,24 +70,24 @@ A setter that never triggers (stuck, or broken open) would let a setter search
 drive the tool into it at the search feed. So the four buttons that search for
 the setter (Z zero + setter reference, Setter reference with current tool,
 Measure tool and Setter check, including Measure in the M6 panel) stay off, with
-"Run the Setter press test first", until a **Setter press test** has passed in
-this page. Go to tool change, Status and the press test itself are always
-available. The Setup area shows **Setter: not verified**, **passed** or
-**failed**.
+"Run the Setter press test first", until a **Setter press test** has passed. Go
+to tool change, Status and the press test itself are always available. The Setup
+area shows **Setter: not verified**, **passed** or **failed**.
 
 - The press test passes when the widget sees the toolsetter stop Z, in a status
   report during the creep or in the one it asks for once Z stopped.
 - It fails when the 3D probe stops Z instead, or when it ends in an alarm (ALARM
   5: the setter did not respond).
-- The setter goes back to not verified when the page is loaded again, the
-  connection to CNCjs drops, the port is closed or opened again, the controller
-  is reset, a press test does not finish (Stop, an error line, a lost
-  connection), or a block that had already sent its setter search does not
-  finish (an alarm, Stop, an error line, a lost connection). A press test whose
-  touch the widget did not see leaves it not verified: run it again, holding the
-  plunger until Z stops.
-
-Nothing is stored: every page load needs one press.
+- The passed state is persisted per port in the browser, so page/widget reloads,
+  socket reconnects and port close/reopen do not require re-testing while the
+  machine stays up and homed.
+- The setter goes back to not verified when the controller is reset, the machine
+  homes (`Home`), `$#` reports `[PRB:...:0]` (controller rebooted or a probe
+  failed while the page was away), you switch to another port, a press test does
+  not finish (Stop, an error line, a lost connection), or a block that had
+  already sent its setter search does not finish (an alarm, Stop, an error line,
+  a lost connection). A press test whose touch the widget did not see leaves it
+  not verified: run it again, holding the plunger until Z stops.
 
 ### While a block runs
 
@@ -106,15 +109,16 @@ connection to CNCjs or a port opened again ends the step, saying so.
 ### Reference panel
 
 The panel reads the `$#` reply every block ends with (Status sends it too, and
-the widget reads `$#` by itself in Tool change mode once the machine is Idle
-with no program running or held at an M6 and the controller settings are in,
-after joining a port and after a Zero routine has run): work Z0 (G54 Z), R
-(G59.3 Z), the TLO and the state: **OK**, **Stale** (G59.3 X is not G54 Z, to 3
-decimals: work Z0 was changed after the reference), **Missing** (G59.3 Y is not
-1) or **Unknown** (not read yet). After Measure it shows the previous and new
-G54 Z and how much longer or shorter the new tool is. The panel only knows what
-`$#` said: a Z0 set from the Axes widget, the console or the pendant shows up at
-the next read, and Measure's interlock catches it in any case.
+the widget reads `$#` by itself once the machine is Idle with no program running
+or held at an M6 and the controller settings are in, after joining a port and
+after a Zero routine has run): active WCS work Z0 (`G54`–`G59`), R (`G59.3 Z`),
+the TLO and the state: **OK**, **Stale** (G59.3 X is not active WCS Z, to 3
+decimals: work Z0 was changed after the reference), **Wrong WCS** (the reference
+was stored for a different WCS than the active one), **Missing** (G59.3 Y is not
+1–6) or **Unknown** (not read yet). After Measure it shows the previous and new
+work Z0 and how much longer or shorter the new tool is. The panel only knows
+what `$#` said: a Z0 set from the Axes widget, the console or the pendant shows
+up at the next read, and Measure's interlock catches it in any case.
 
 ### Settings
 
@@ -154,9 +158,10 @@ reference are off while a program is paused.
 CNCjs's own toolbar Resume stays available and is **not** gated by the widget:
 it resumes whether or not the new tool was measured.
 
-The blocks leave the machine in `G0 G21 G90 G94 G49 G54`, spindle off, feed F30.
-The program must turn the spindle back on, set `G20` again if it is in inches,
-move XY before Z goes down, and give the first feed move an `F`.
+The blocks leave the machine in `G0 G90 G94 G49`, spindle off, feed F30, with
+the original unit mode (`G20` or `G21`) and active WCS (`G54`–`G59`) preserved.
+The program must turn the spindle back on, move XY before Z goes down, and give
+the first feed move an `F`.
 
 ## Zero (3D probe XY)
 
@@ -170,15 +175,15 @@ X and/or Y from the trigger, compensated by the tip radius.
 The moves are gSender's (move beside the stock, fast search, back off, slow
 touch, and around the corner between X and Y), but the zero is not taken where
 the probe stopped: the controller stops a little past the trigger (0.106 mm
-after an F100 search on this machine). Each routine sets G54 from the trigger
-the controller latched, in machine coordinates: probing toward +X
-`G10 L2 P1 X[#5061 + R]`, toward -X `X[#5061 - R]`, and the same for Y with
-`#5062`, where R is half the effective tip diameter. That needs a controller
-that evaluates `#5061`/`#5062` in expressions, as FluidNC 4.x does. Z, G59.3
-and the tool length offset are left alone. Like Tool change, Zero works in G54:
-a routine starts with `G21 G94 G54` and ends in `G90 G0`, so the machine is
-left in G21 and G54 whatever it was in; set `G20` again afterwards if you work
-in inches.
+after an F100 search on this machine). Each routine sets the active WCS (`G10 L2
+P0`) from the trigger the controller latched, in machine coordinates: probing
+toward +X `G10 L2 P0 X[#5061 + R]`, toward -X `X[#5061 - R]`, and the same for Y
+with `#5062`, where R is half the effective tip diameter. That needs a
+controller that evaluates `#5061`/`#5062` and `#<_metric>` in expressions, as
+FluidNC 4.x does. Z, G59.3 and the tool length offset are left alone. Like Tool
+change, Zero works in whatever WCS (`G54`–`G59`) is active: a routine saves
+`#<_metric>`, runs in `G21 G94`, ends in `G90 G0`, and restores `G20` or `G21`
+at the end.
 
 A setting that rounds to 0 as sent (3 decimals; the tip diameter is sent as a
 radius with 4), is not a number, or is 100000 or more is marked in Settings,
