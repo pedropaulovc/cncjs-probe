@@ -215,10 +215,14 @@ test('statusReportState reads raw Grbl status lines including Home', () => {
 });
 
 test('isManualG20 matches modal G20 lines and ignores jogs, $ commands, comments and G21', () => {
-    for (const line of ['G20', 'g20', 'G020', 'G90G20', 'N10G20', 'G20 (was G21)', 'G20 ; G21']) {
+    for (const line of ['G20', 'g20', 'G020', 'G90G20', 'N10G20', 'G20 (was G21)', 'G20 ; G21', '(note; ok) G20', '; (note\nG20 (in)']) {
         assert.equal(isManualG20(line), true, line);
     }
-    for (const line of ['$J=G91 G20 X1 F100', '$N0=G20', '(G20)', '; G20', 'G0 X0 (G20)', 'G20 G21', 'G20.1', 'G21', '']) {
+    for (const line of [
+        '$J=G91 G20 X1 F100', '$N0=G20', '(G20)', '; G20', '; G20\n', '; G20\nG0 X0',
+        'G20 (note; ok) G21', 'G20 ; (note\nG21 (mm)', 'G0 X0\n$J=G91 G20 X1 F100', 'G0 X0\n$N0=G20',
+        'G0 X0 (G20)', 'G20 G21', 'G20.1', 'G21', '',
+    ]) {
         assert.equal(isManualG20(line), false, line);
     }
 });
