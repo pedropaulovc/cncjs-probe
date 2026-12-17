@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-16
+
+- **Preserve `G20`/`G21` modal units across every button.** Every Tool change
+  and Zero motion/probing block saves `#<_metric>` into `#<_probe_metric>`
+  before switching to `G21` and restores `G[20 + #<_probe_metric>]` at the end.
+  **Status** no longer sends `G21`. If a `G20` block aborts mid-way (Stop,
+  alarm, error, disconnect, or port close), the widget warns that the controller
+  was left in `G21`, gates M6 **Resume program**, and restores `G20` on the next
+  **Status** or retry (or clears the gate once a manual modal `G20` is
+  acknowledged).
+- **Use the active work coordinate system (`G54`–`G59`).** Offset-writing
+  blocks no longer force `G54`: **Zero**, **Z zero + setter reference**,
+  **Setter reference with current tool**, and **Measure tool** write to the
+  active WCS via `G10 L2 P0`, store `#5220` (`1`–`6`) in `G59.3 Y`, interlock
+  against `#[5203 + #5220 * 20]` and `#5220`, and block unsupported WCS
+  (`G59.1`–`G59.3`) in both UI and G-code. The Reference panel parses
+  `G54`–`G59`, displays the active WCS Z, and flags **Wrong WCS** (locking M6
+  **Resume program**) when the stored reference belongs to a different WCS.
+- **Keep setter verification across reloads, reconnects, and port close/reopen.**
+  Per-port session state (`setterCheck`, controller verification token, pending
+  unit restore, numbered M6 pause progress, and last measurement) is persisted
+  in `localStorage`. When **Setter press test** passes, the widget writes a
+  volatile FluidNC parameter (`#<_cncjs_setter_ok>=<token>`) and confirms it
+  on reload/reconnect/reopen via `EXISTS` + `D#<_cncjs_setter_ok>` (showing
+  `Setter: verifying…` until confirmed), so reboots cannot bypass the lock and
+  3D probes cannot falsely unlock it. Reset, homing (`$H` / `Home`), port
+  switch, failed press test, or an aborted setter search still invalidate the
+  setter state.
+
 ## [0.2.1] - 2026-12-09
 
 - The widget now sets CNCjs's Tool Change Policy to **Ignore M6 commands**
