@@ -52,15 +52,20 @@ the WCS and `G59.3` parameters (`#5223`–`#5323`, `#5381`–`#5383`) and o-word
 
 A longer or shorter tool moves the stock top by the same amount in every WCS, so
 Measure tool works out the length difference once from the setter trigger,
-Δ = (`setter trigger - R`) − active WCS Z, before writing anything, and adds it
-to the Z of `G54`–`G59` (X and Y stay). Each WCS whose Z0 was set with the tool
-just replaced stays right for the new tool: after a `G55` setup with several tool
-changes, `G54` Z0 is still on its stock top. The reference still belongs to one
-WCS: back in `G54`, the Reference panel reads **Wrong WCS** until you click
-**Setter reference with current tool** there, with no new Z touch-off since
-`G54` Z already matches the tool in the spindle. A WCS that was never set, or
-whose Z0 was set with a tool later changed without Measure tool, moves by Δ too
-and stays as wrong as it was.
+Δ = (`setter trigger - R`) − active WCS Z, before writing anything. It sets the
+active WCS Z to `setter trigger - R`, adds Δ to the Z of every other WCS of
+`G54`–`G59` (X and Y stay), and refreshes the copy in `G59.3 X` last. Each WCS
+whose Z0 was set with the tool just replaced stays right for the new tool: after
+a `G55` setup with several tool changes, `G54` Z0 is still on its stock top. The
+reference still belongs to one WCS: back in `G54`, the Reference panel reads
+**Wrong WCS** until you click **Setter reference with current tool** there, with
+no new Z touch-off since `G54` Z already matches the tool in the spindle. A WCS
+that was never set, or whose Z0 was set with a tool later changed without
+Measure tool, moves by Δ too and stays as wrong as it was. A Measure tool
+stopped after its first offset write (Stop, a lost connection, a reset) leaves
+the reference **Stale**, so its interlock refuses a retry that would move the
+other WCSs twice; the other WCSs may or may not have moved by then, so check
+their Z0 before using them.
 
 Each button sends one block through CNCjs's feeder. Motion and probing blocks
 save the controller's unit mode (`#<_probe_metric>=#<_metric>`), run in machine
