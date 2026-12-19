@@ -736,7 +736,7 @@ test('embedded in CNCjs, a block can be sent only once, even before CNCjs report
 
 // Gets a program held at M6 to a measured tool, Resume unlocked.
 const measuredAtM6 = async (page) => {
-    const { fire, feeder, start, reply, button } = page;
+    const { fire, feeder, start, reply, button, message } = page;
     await fire('workflow:state', 'paused');
     await fire('sender:status', { hold: true, holdReason: { data: 'M6', msg: 'M6 T2' }, sent: 120, total: 900, received: 120 });
     if (await page.setterState() !== 'Setter: passed') await page.passSetter();
@@ -744,6 +744,7 @@ const measuredAtM6 = async (page) => {
     await feeder.through(feeder.total() - 1);
     await feeder.step({ replies: ['[G54:0.000,0.000,-165.500]', '[G59.3:-165.500,1.000,-30.644]'] });
     await reply(IDLE_REPORT);
+    assert.match(await message(), /Tool measured: work Z0 in every WCS \(G54-G59\) moved with the tool length\./);
     assert.equal(await button('Resume program').isDisabled(), false);
 };
 

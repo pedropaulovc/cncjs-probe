@@ -5,7 +5,9 @@
 // its Z offset is #[5203 + #5220 * 20]). The setter reference R = setter trigger
 // - work Z0 lives in G59.3 Z, with a copy of work Z0 in G59.3 X and G59.3 Y set
 // to #5220 (1-6) marking which WCS the reference belongs to. Measuring a new tool
-// sets the active WCS Z = setter trigger - R (G10 L2 P0). Every motion block
+// shifts the Z of every WCS G54-G59 by the length difference (setter trigger - R
+// - active WCS Z), so the active WCS Z becomes setter trigger - R (G10 L2 P0) and
+// the other WCSs stay right for the new tool. Every motion block
 // saves the controller's unit mode (#<_metric>) before switching to G21 and
 // restores G20/G21 at the end. The safety logic stays in the controller's G-code:
 // the o-word interlock in Measure, the trigger height latched in #5063, and the
@@ -94,6 +96,19 @@ const RESTORE_UNITS = 'G[20 + #<_probe_metric>]';
 // #5220 is 1..6 for G54..G59; WCS offsets are 20 apart (#5223, #5243, ..., #5323).
 const ACTIVE_WCS_Z = '#[5203 + #5220 * 20]';
 const WCS_GUARD = ['o100 if [[#5220 LT 1] OR [#5220 GT 6]]', `G91 G38.2 Z${n(INTERLOCK_RISE)} F10`, 'o100 endif', 'G90'];
+// Measure: the length difference, worked out once from the latched setter trigger
+// before any offset is written. The active WCS Z is set first, to setter trigger -
+// R, so an abort after any write leaves it unequal to the G59.3 X copy and the
+// interlock refuses a retry that would shift the other WCSs twice. Then every WCS
+// of G54-G59 (P1-P6) gets the difference times [#5220 NE n]: the active one adds 0.
+// No o-word branch here, so a Stop or lost connection never leaves FluidNC
+// skipping lines. The copy is refreshed last.
+const TOOL_DELTA = '#<_probe_tool_delta>';
+const SHIFT_ALL_WCS_Z = [
+    `${TOOL_DELTA}=[#5063 - #5383 - ${ACTIVE_WCS_Z}]`,
+    'G10 L2 P0 Z[#5063 - #5383]',
+    ...WCS_NAMES.map((_, i) => `G10 L2 P${i + 1} Z[#${5223 + i * 20} + ${TOOL_DELTA} * [#5220 NE ${i + 1}]]`),
+];
 
 // Volatile FluidNC global parameter used to confirm the controller did not reboot
 // since the last Setter press test (only set when pressTest passes, never by 3D probes).
@@ -168,7 +183,7 @@ export const toolChangeBlocks = (tc, zTravel = DEFAULT_Z_TRAVEL, { restoreUnits 
                 // interlock: ALARM 5 when active WCS is outside G54-G59, active WCS Z changed since the reference, or reference is missing / for another WCS
                 `o100 if [[#5220 LT 1] OR [#5220 GT 6] OR [#5381 NE ${ACTIVE_WCS_Z}] OR [#5382 NE #5220]]`, `G91 G38.2 Z${n(INTERLOCK_RISE)} F10`, 'o100 endif', 'G90',
                 ...overSetter.slice(1), ...setterTouch,
-                'G10 L2 P0 Z[#5063 - #5383]', `G10 L2 P9 X${ACTIVE_WCS_Z}`, travel, restore, '$#',
+                ...SHIFT_ALL_WCS_Z, `G10 L2 P9 X${ACTIVE_WCS_Z}`, travel, restore, '$#',
             ],
             check: ['M5', ...save, 'G21 G94 G90 G49', ...overSetter, ...setterTouch.slice(0, -1), ...slowTouch, ...slowTouch, 'G90', travel, restore],
             // no $G: CNCjs hides its ok and the feeder would wait forever; restores G20 only after an aborted G20 block

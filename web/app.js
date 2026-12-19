@@ -988,7 +988,7 @@ function finishToolChangeStep() {
     }
     if (action === 'zeroReference') say(reference === 'ok' ? 'Work Z0 and setter reference stored.' : `Z zero + setter reference finished, but${notOk}`, reference === 'ok' ? 'success' : 'warning');
     if (action === 'reference') say(reference === 'ok' ? 'Setter reference stored.' : `Setter reference finished, but${notOk}`, reference === 'ok' ? 'success' : 'warning');
-    if (action === 'measure') say(reference === 'ok' ? 'Tool measured: work Z0 moved with the tool length.' : `Measure tool finished, but${notOk}`, reference === 'ok' ? 'success' : 'warning');
+    if (action === 'measure') say(reference === 'ok' ? 'Tool measured: work Z0 in every WCS (G54-G59) moved with the tool length.' : `Measure tool finished, but${notOk}`, reference === 'ok' ? 'success' : 'warning');
     if (action === 'check') say('Setter check done: the three slow PRB Z values in the console should agree within 0.01 mm.', 'info');
     if (action === 'go' || action === 'status') say(null);
 }
