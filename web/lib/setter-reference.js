@@ -99,18 +99,15 @@ const WCS_GUARD = ['o100 if [[#5220 LT 1] OR [#5220 GT 6]]', `G91 G38.2 Z${n(INT
 // Measure: the length difference, worked out once from the latched setter trigger
 // before any offset is written. The active WCS Z is set first, to setter trigger -
 // R, so an abort after any write leaves it unequal to the G59.3 X copy and the
-// interlock refuses a retry that would shift the other WCSs twice. Then the
-// difference is added to the Z of every other WCS of G54-G59 (P1-P6), and the copy
-// is refreshed last.
+// interlock refuses a retry that would shift the other WCSs twice. Then every WCS
+// of G54-G59 (P1-P6) gets the difference times [#5220 NE n]: the active one adds 0.
+// No o-word branch here, so a Stop or lost connection never leaves FluidNC
+// skipping lines. The copy is refreshed last.
 const TOOL_DELTA = '#<_probe_tool_delta>';
 const SHIFT_ALL_WCS_Z = [
     `${TOOL_DELTA}=[#5063 - #5383 - ${ACTIVE_WCS_Z}]`,
     'G10 L2 P0 Z[#5063 - #5383]',
-    ...WCS_NAMES.flatMap((_, i) => [
-        `o${101 + i} if [#5220 NE ${i + 1}]`,
-        `G10 L2 P${i + 1} Z[#${5223 + i * 20} + ${TOOL_DELTA}]`,
-        `o${101 + i} endif`,
-    ]),
+    ...WCS_NAMES.map((_, i) => `G10 L2 P${i + 1} Z[#${5223 + i * 20} + ${TOOL_DELTA} * [#5220 NE ${i + 1}]]`),
 ];
 
 // Volatile FluidNC global parameter used to confirm the controller did not reboot

@@ -12,8 +12,9 @@
   trigger (`#<_probe_tool_delta>=[#5063 - #5383 - #[5203 + #5220 * 20]]`),
   after the unchanged interlock and before writing any offset, sets the active
   WCS Z to `setter trigger - R` exactly as before, then adds the difference to
-  the Z of every other WCS of `G54`–`G59` (`G10 L2 P1`–`P6`, each behind
-  `o10n if [#5220 NE n]`), and refreshes the `G59.3 X` copy last. A Measure
+  the Z of every other WCS of `G54`–`G59` (`G10 L2 P1`–`P6`, each adding the
+  difference times `[#5220 NE n]`, so the active one adds 0 and no o-word
+  branch is left open by a Stop), and refreshes the `G59.3 X` copy last. A Measure
   stopped after its first write leaves the reference **Stale**, so the
   interlock refuses a retry that would move the other WCSs twice. The `G59.3`
   reference still belongs to one WCS and its copy follows the active WCS Z: in
