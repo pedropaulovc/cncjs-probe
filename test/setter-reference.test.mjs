@@ -74,7 +74,17 @@ const expectedFromFixture = (action, lines) => {
             continue;
         }
         if (line === 'G10 L2 P1 Z[#5063 - #5383]') {
-            out.push('G10 L2 P0 Z[#5063 - #5383]');
+            // Measure shifts every WCS G54-G59 by the length difference, then sets the active one exactly
+            out.push(
+                '#<_probe_tool_delta>=[#5063 - #5383 - #[5203 + #5220 * 20]]',
+                'G10 L2 P1 Z[#5223 + #<_probe_tool_delta>]',
+                'G10 L2 P2 Z[#5243 + #<_probe_tool_delta>]',
+                'G10 L2 P3 Z[#5263 + #<_probe_tool_delta>]',
+                'G10 L2 P4 Z[#5283 + #<_probe_tool_delta>]',
+                'G10 L2 P5 Z[#5303 + #<_probe_tool_delta>]',
+                'G10 L2 P6 Z[#5323 + #<_probe_tool_delta>]',
+                'G10 L2 P0 Z[#5063 - #5383]',
+            );
             continue;
         }
         if (line === 'G10 L2 P9 X[#5223]') {
@@ -105,8 +115,11 @@ test('with the default settings every block matches its validated core, preservi
     assert.deepEqual(Object.keys(blocks).sort(), Object.keys(MACROS).sort());
     for (const [action, file] of Object.entries(MACROS)) {
         assert.deepEqual(blocks[action], expectedFromFixture(action, await macro(file)), file);
-        // no block hardcodes G54 or P1
-        for (const line of blocks[action]) assert.doesNotMatch(line, /\b(G54|P1)\b/, `${action}: ${line}`);
+        // no block hardcodes G54 or P1, except Measure shifting every WCS by the same difference
+        for (const line of blocks[action]) {
+            if (action === 'measure' && /^G10 L2 P[1-6] Z\[#5\d{3} \+ #<_probe_tool_delta>\]$/.test(line)) continue;
+            assert.doesNotMatch(line, /\b(G54|P1)\b/, `${action}: ${line}`);
+        }
     }
     // Status leaves G20/G21 alone; every motion block saves and restores units
     assert.equal(blocks.status.some((l) => /G2[01]/.test(l)), false);
@@ -121,6 +134,98 @@ test('with the default settings every block matches its validated core, preservi
         assert.equal(g20[action].includes('#<_probe_metric>=#<_metric>'), false, action);
         assert.ok(g20[action].includes('G20'), action);
     }
+});
+
+// The few FluidNC expressions the blocks use: numbers, #n, #[expr], #<name>, [ ], + - *.
+const evaluate = (text, params) => {
+    let at = 0;
+    const skip = () => { while (text[at] === ' ') at += 1; };
+    const operand = () => {
+        skip();
+        if (text[at] === '-') { at += 1; return -operand(); }
+        if (text[at] === '[') {
+            at += 1;
+            const value = sum();
+            skip();
+            assert.equal(text[at], ']', text);
+            at += 1;
+            return value;
+        }
+        if (text[at] === '#') {
+            at += 1;
+            if (text[at] === '<') {
+                const end = text.indexOf('>', at);
+                const name = text.slice(at + 1, end);
+                at = end + 1;
+                assert.ok(name in params, `#<${name}> is not set`);
+                return params[name];
+            }
+            const id = Math.trunc(operand());
+            assert.ok(id in params, `#${id} is not set`);
+            return params[id];
+        }
+        const number = /^\d+(\.\d+)?/.exec(text.slice(at));
+        assert.ok(number, text);
+        at += number[0].length;
+        return Number(number[0]);
+    };
+    const product = () => {
+        let value = operand();
+        for (skip(); text[at] === '*'; skip()) { at += 1; value *= operand(); }
+        return value;
+    };
+    const sum = () => {
+        let value = product();
+        for (skip(); text[at] === '+' || text[at] === '-'; skip()) {
+            const op = text[at];
+            at += 1;
+            value = op === '+' ? value + product() : value - product();
+        }
+        return value;
+    };
+    const value = sum();
+    assert.equal(at, text.length, text);
+    return value;
+};
+
+// Runs a block's parameter assignments and G10 L2 writes against a parameter table
+// (G54-G59 Z at #5223..#5323, G59.3 at #5381-#5383, #5220 the active WCS).
+const applyOffsetWrites = (lines, params) => {
+    const p = { ...params };
+    for (const line of lines) {
+        const assign = /^#<(\w+)>=(.+)$/.exec(line);
+        if (assign) { p[assign[1]] = evaluate(assign[2], p); continue; }
+        if (!line.startsWith('G10')) continue;
+        const g10 = /^G10 L2 P(\d) ([XYZ])(.+)$/.exec(line);
+        assert.ok(g10, line);
+        const system = Number(g10[1]) === 0 ? p[5220] : Number(g10[1]);
+        const base = system === 9 ? 5381 : 5201 + system * 20;
+        p[base + 'XYZ'.indexOf(g10[2])] = evaluate(g10[3], p);
+    }
+    return p;
+};
+
+test('Measure tool shifts the Z of every WCS G54-G59 by the length difference, after the interlock', () => {
+    const { blocks } = toolChangeBlocks(DEFAULT_TOOL_CHANGE);
+    const { measure } = blocks;
+    // nothing is written before the interlock and the setter touch latch #5063
+    const firstWrite = measure.findIndex((line) => /^G10\b/.test(line) || (/^#</.test(line) && line !== '#<_probe_metric>=#<_metric>'));
+    assert.ok(measure.findIndex((line) => line.startsWith('o100 if')) < firstWrite);
+    assert.ok(measure.lastIndexOf(`G38.2 Z-5 F${DEFAULT_TOOL_CHANGE.slowFeed}`) < firstWrite);
+    // G55 active; work Z0 and the reference were set in G55 with the old tool (R = -30)
+    const wcsZ = { 5223: -180.594, 5243: -120.25, 5263: -50, 5283: 0, 5303: 12.5, 5323: -7 };
+    const before = { _metric: 1, 5220: 2, 5063: -147.25, 5381: -120.25, 5382: 2, 5383: -30, ...wcsZ };
+    // the new tool sticks out 3 mm further: the setter triggers 3 mm higher (-150.25 -> -147.25)
+    const after = applyOffsetWrites(measure, before);
+    for (const [id, z] of Object.entries(wcsZ)) assert.equal(after[id].toFixed(3), (z + 3).toFixed(3), `#${id}`);
+    // active WCS Z is exactly trigger - R; the reference copy follows it, R and its WCS stay
+    assert.equal(after[5243], before[5063] - before[5383]);
+    assert.equal(after[5381], after[5243]);
+    assert.equal(after[5382], 2);
+    assert.equal(after[5383], -30);
+    // a shorter tool lowers every WCS by the same amount
+    const shorter = applyOffsetWrites(measure, { ...before, 5063: -152.25 });
+    for (const [id, z] of Object.entries(wcsZ)) assert.equal(shorter[id].toFixed(3), (z - 2).toFixed(3), `#${id}`);
 });
 
 test('CNCjs\'s feeder passes every line through translate-expression unchanged', () => {

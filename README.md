@@ -24,9 +24,9 @@ cncjs --mount /probe:node_modules/cncjs-probe/web
 
 In CNCjs, add a **Custom Widget** and set its URL to `/probe/`. Open a port and
 the widget follows that machine, through CNCjs's Grbl controller. Both modes
-send G-code with controller-side `#` parameters (`#5061`-`#5063`, `#5223`,
-`#5381`-`#5383`) and expressions, as FluidNC 4.x has; plain Grbl 1.1 rejects
-them.
+send G-code with controller-side `#` parameters (`#5061`-`#5063`, `#5220`,
+`#5223`-`#5323`, `#5381`-`#5383`, named parameters) and expressions, as FluidNC
+4.x has; plain Grbl 1.1 rejects them.
 
 Opened on its own (any static server on the `web` directory), the page only
 previews the G-code.
@@ -44,15 +44,28 @@ keeps, so work Z0 follows the tool. Work Z0 lives in the active work coordinate
 system (`G54`–`G59`, `#5220` = 1–6). The setter reference R (setter trigger
 height minus active WCS Z) lives in `G59.3 Z`, with a copy of active WCS Z in
 `G59.3 X` and the active WCS number (`#5220`, 1–6) in `G59.3 Y`. Measuring a new
-tool sets the active WCS Z (`G10 L2 P0`) to `setter trigger - R`. It needs a
-controller with `#5063` (last probe Z), `#<_metric>`, `#5220`, the WCS and
-`G59.3` parameters (`#5223`–`#5323`, `#5381`–`#5383`) and o-word `if`, as
-FluidNC 4.x has.
+tool sets the active WCS Z (`G10 L2 P0`) to `setter trigger - R` and moves the Z
+of every other WCS (`G54`–`G59`) by the same length difference. It needs a
+controller with `#5063` (last probe Z), `#<_metric>`, named parameters, `#5220`,
+the WCS and `G59.3` parameters (`#5223`–`#5323`, `#5381`–`#5383`) and o-word
+`if`, as FluidNC 4.x has.
+
+A longer or shorter tool moves the stock top by the same amount in every WCS, so
+Measure tool works out the length difference once from the setter trigger,
+Δ = (`setter trigger - R`) − active WCS Z, before writing anything, and adds it
+to the Z of `G54`–`G59` (X and Y stay). Each WCS whose Z0 was set with the tool
+just replaced stays right for the new tool: after a `G55` setup with several tool
+changes, `G54` Z0 is still on its stock top. The reference still belongs to one
+WCS: back in `G54`, the Reference panel reads **Wrong WCS** until you click
+**Setter reference with current tool** there, with no new Z touch-off since
+`G54` Z already matches the tool in the spindle. A WCS that was never set, or
+whose Z0 was set with a tool later changed without Measure tool, moves by Δ too
+and stays as wrong as it was.
 
 Each button sends one block through CNCjs's feeder. Motion and probing blocks
 save the controller's unit mode (`#<_probe_metric>=#<_metric>`), run in machine
 mm (`G21`), and restore `G20` or `G21` (`G[20 + #<_probe_metric>]`) at the end,
-leaving the active WCS untouched:
+leaving the active WCS selection untouched:
 
 | Button | What it does |
 | --- | --- |
@@ -60,7 +73,7 @@ leaving the active WCS untouched:
 | Z zero + setter reference (3D probe only) | With the 3D probe 3-8 mm above the stock: tap the stylus (the tap gate), then it touches the stock, sets active WCS Z (`G10 L2 P0`), and touches the setter to store the reference. A cutter would plunge into the stock. |
 | Setter reference with current tool | After setting work Z0 some other way, with that same tool still in. |
 | Go to tool change | Spindle off, up to the travel Z, over the setter, down to the swap Z. |
-| Measure tool | Touches the setter and moves active WCS Z (`G10 L2 P0`) by the length difference. The interlock stops it with ALARM 5 (after 0.1 mm up) when active WCS Z changed since the reference, the reference belongs to another WCS, or no reference is stored. |
+| Measure tool | Touches the setter, sets active WCS Z (`G10 L2 P0`) to `setter trigger - R` and moves the Z of every WCS `G54`–`G59` by that same length difference. The interlock stops it with ALARM 5 (after 0.1 mm up), before any offset is written, when active WCS Z changed since the reference, the reference belongs to another WCS, or no reference is stored. |
 | Setter check | Three slow touches with the current tool; the PRB Z values in the console should agree within 0.01 mm. Changes no offsets. |
 | Status | No motion: restores `G94 G90 G49`, cancels a probe motion mode and prints `$/probe` and `$#`. Leaves `G20`/`G21` and the active WCS unchanged. Run it after any alarm. |
 

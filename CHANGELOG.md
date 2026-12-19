@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-19
+
+- **Measure tool keeps every work offset right.** A tool-length change moves
+  the stock top by the same amount in every WCS, but **Measure tool** (also
+  Measure in the M6 panel) used to set only the active WCS Z, so a `G54` Z0 set
+  before a `G55` setup with tool changes was silently off by the length
+  difference. Measure tool now works out the difference once from the setter
+  trigger (`#<_probe_tool_delta>=[#5063 - #5383 - #[5203 + #5220 * 20]]`),
+  after the unchanged interlock and before writing any offset, adds it to the Z
+  of `G54`–`G59` (`G10 L2 P1`–`P6`), and then sets the active WCS Z to
+  `setter trigger - R` exactly as before. The `G59.3` reference still belongs to
+  one WCS and its copy follows the active WCS Z: in another WCS, run **Setter
+  reference with current tool** (no new Z touch-off) before measuring there.
+  A WCS that was never set moves by the difference too.
+
 ## [0.2.3] - 2026-12-16
 
 - **Zero completion message.** When a Zero probing routine finishes cleanly,
