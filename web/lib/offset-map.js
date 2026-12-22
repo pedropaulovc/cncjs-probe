@@ -20,7 +20,6 @@ const LOW = 128;
 const DELTA_GAP = 16;
 
 const at3 = (value) => Number(value.toFixed(3));
-const short = (value) => String(Number(value.toFixed(1)));
 // never promises more room than there is
 const roomDown = (value) => Math.floor(at3(at3(value) * 10)) / 10;
 
@@ -31,9 +30,9 @@ const spreadLabels = (marks) => {
         if (i > 0) mark.labelY = Math.max(mark.labelY, spread[i - 1].labelY + LABEL_GAP);
     });
     let limit = RAIL_BOTTOM;
-    for (const mark of spread.toReversed()) {
-        mark.labelY = Math.min(mark.labelY, limit);
-        limit = mark.labelY - LABEL_GAP;
+    for (let i = spread.length - 1; i >= 0; i -= 1) {
+        spread[i].labelY = Math.min(spread[i].labelY, limit);
+        limit = spread[i].labelY - LABEL_GAP;
     }
     return spread;
 };
@@ -53,25 +52,28 @@ const captionOf = (state, storedWcs) => {
 //    setterTop, stockTop: levels of the side view; stockTop is null when work Z0 is not known
 //    delta: { change: 'longer' | 'shorter', y } | null, y the previous tool's tip
 //    drift: { mm, y } | null, y the stored work Z0
-//    fit: { longer, shorter } | null, mm the next tool may differ from the measured one
+//    fit: { status: 'ok', longer, shorter }, mm the next tool may differ from the measured one |
+//         { status: 'outside' }, the trigger is outside the setter search | null, not known
 export const offsetMap = ({ reference, wcs, state, result, toolChange, zTravel }) => {
     const ok = state === REFERENCE_OK;
     const workZ = state === REFERENCE_UNKNOWN ? null : reference.wcs[wcs]?.[2] ?? null;
     const r = ok ? at3(reference.g593[2]) : null;
     const trigger = ok ? at3(workZ + reference.g593[2]) : null;
     const stored = state === REFERENCE_STALE ? reference.g593[0] : null;
-    const searchEnd = toolChange && toolChange.swapZ - toolChange.setterSearch;
+    // as sent, 3 decimals: binary floats would put an exact boundary off the rail
+    const swapZ = toolChange && at3(toolChange.swapZ);
+    const searchEnd = toolChange && at3(swapZ - at3(toolChange.setterSearch));
 
     const marks = [
         { id: 'top', label: '0', z: 0 },
-        { id: 'swap', label: toolChange && `Swap ${short(toolChange.swapZ)}`, z: toolChange && toolChange.swapZ },
+        { id: 'swap', label: 'Swap Z', z: swapZ },
         { id: 'trigger', label: 'Setter', z: trigger },
         { id: 'workZ', label: 'Work Z0', z: workZ },
         { id: 'stored', label: 'Stored Z0', z: stored },
-        { id: 'end', label: toolChange && `End ${short(searchEnd)}`, z: searchEnd },
+        { id: 'end', label: 'End', z: searchEnd },
     ]
         // a position off the rail gets no mark rather than a wrong one
-        .filter(({ z }) => z !== null && z <= 0 && z >= -zTravel)
+        .filter(({ z }) => z !== null && z <= 0 && at3(z) >= -at3(zTravel))
         .map(({ id, label, z }) => ({ id, label, y: RAIL_TOP + (-z / zTravel) * (RAIL_BOTTOM - RAIL_TOP) }));
 
     const side = Math.sign(r ?? 0);
@@ -85,7 +87,7 @@ export const offsetMap = ({ reference, wcs, state, result, toolChange, zTravel }
         stockTop,
         delta: deltaOf({ ok, wcs, workZ, result, setterTop }),
         drift: stored === null ? null : driftOf(at3(at3(workZ) - at3(stored)), stockTop),
-        fit: ok && toolChange ? fitOf(roomDown(toolChange.swapZ - trigger), roomDown(trigger - searchEnd)) : null,
+        fit: ok && toolChange ? fitOf(roomDown(swapZ - trigger), roomDown(trigger - searchEnd)) : null,
         caption: captionOf(state, referenceWcs(reference)),
     };
 };
@@ -104,5 +106,5 @@ const deltaOf = ({ ok, wcs, workZ, result, setterTop }) => {
 
 const driftOf = (mm, stockTop) => ({ mm, y: stockTop + Math.sign(mm) * DELTA_GAP });
 
-// The setter search runs from the swap Z to its end: a trigger outside it leaves no range to state.
-const fitOf = (longer, shorter) => (longer < 0 || shorter < 0 ? null : { longer, shorter });
+// The setter search runs from the swap Z to its end.
+const fitOf = (longer, shorter) => (longer < 0 || shorter < 0 ? { status: 'outside' } : { status: 'ok', longer, shorter });

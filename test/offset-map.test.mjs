@@ -56,9 +56,12 @@ test('the length change is shown only for the work Z0 that Measure wrote', () =>
 });
 
 test('the room for the next tool is what the setter search covers, rounded down', () => {
-    assert.deepEqual(mapOf().fit, { longer: 122.7, shorter: 142.2 });
-    assert.deepEqual(mapOf({ z: -186.2, r: -25 }).fit, { longer: 126.2, shorter: 138.8 });
-    assert.equal(mapOf({ z: -50 }).fit, null);
+    assert.deepEqual(mapOf().fit, { status: 'ok', longer: 122.7, shorter: 142.2 });
+    assert.deepEqual(mapOf({ z: -186.2, r: -25 }).fit, { status: 'ok', longer: 126.2, shorter: 138.8 });
+    // settings count as sent, to 3 decimals
+    const sent = { ...DEFAULT_TOOL_CHANGE, swapZ: -85.0004, setterSearch: 265.0004 };
+    assert.equal(mapOf({ z: -349.901, r: 0, toolChange: sent }).fit.shorter, 0);
+    assert.deepEqual(mapOf({ z: -50 }).fit, { status: 'outside' });
     assert.equal(mapOf({ toolChange: null }).fit, null);
 });
 
@@ -68,6 +71,9 @@ test('rail marks are to scale, keep off-rail positions out, and their labels nev
     assert.equal(y.top, RAIL_TOP);
     assert.ok(Math.abs((y.trigger - y.workZ) / (RAIL_BOTTOM - RAIL_TOP) - 25 / 356) < 1e-9);
     assert.equal(ids(mapOf({ z: -400 })).includes('workZ'), false);
+    // a search that ends exactly at the bottom of the travel
+    const exact = { ...DEFAULT_TOOL_CHANGE, swapZ: -85.1, setterSearch: 271.1 };
+    assert.ok(ids(mapOf({ toolChange: exact, zTravel: 356.2 })).includes('end'));
     for (const options of [{}, { r: 0 }, { r: 0.2 }, { z: 0, r: 0 }, { z: -350, r: 0 }, { z: -355, r: -1 }, { z: -84, r: -1 }, { z: -350, copy: -349 }]) {
         const labels = mapOf(options).marks.map((m) => m.labelY);
         labels.forEach((label, i) => {

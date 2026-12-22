@@ -51,7 +51,7 @@ import {
     toolChangeBlocks,
     toolChangeProblems,
 } from './lib/setter-reference.js';
-import { MARK_IDS, offsetMap } from './lib/offset-map.js';
+import { MARK_IDS, RAIL_BOTTOM, offsetMap } from './lib/offset-map.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -515,6 +515,7 @@ const referenceText = (state, wcs, storedWcs) => {
 };
 const mmText = (value) => (Number.isFinite(value) ? value.toFixed(3) : '—');
 
+const signedMm = (mm) => `${mm > 0 ? '+' : ''}${mm.toFixed(3)}`;
 const showSvg = (el, shown) => setAttr(el, 'display', shown ? 'inline' : 'none');
 
 function renderOffsetMap(map, state) {
@@ -538,10 +539,10 @@ function renderOffsetMap(map, state) {
     // an unread stock is an outline, level with the setter's
     const stockY = stockTop ?? setterTop;
     setAttr($('tc-map-setter'), 'y', String(setterTop));
-    setAttr($('tc-map-setter'), 'height', String(160 - setterTop));
+    setAttr($('tc-map-setter'), 'height', String(RAIL_BOTTOM - setterTop));
     setData($('tc-map-stock'), 'level', stockTop === null ? 'unknown' : 'known');
     setAttr($('tc-map-stock'), 'y', String(stockY));
-    setAttr($('tc-map-stock'), 'height', String(160 - stockY));
+    setAttr($('tc-map-stock'), 'height', String(RAIL_BOTTOM - stockY));
     setAttr($('tc-map-z0'), 'y', String(stockY - 5));
     showSvg($('tc-map-z0'), stockTop !== null && !drift);
 
@@ -568,14 +569,14 @@ function renderOffsetMap(map, state) {
     if (drift) {
         setAttr($('tc-map-drift-level'), 'd', `M230 ${drift.y}H298`);
         setAttr($('tc-map-drift-label'), 'y', String(Math.min(stockY, drift.y) - 5));
-        setText($('tc-map-drift-label'), `moved ${drift.mm > 0 ? '+' : ''}${drift.mm.toFixed(3)}`);
+        setText($('tc-map-drift-label'), `moved ${signedMm(drift.mm)}`);
     }
     setText($('tc-map-caption'), map.caption);
 }
 
-const fitText = ({ trigger, fit }) => {
-    if (trigger === null || toolChangeRoutine().reason) return '';
-    if (!fit) return 'The setter trigger is outside the setter search: check Swap Z and Setter search in Settings.';
+const fitText = (fit) => {
+    if (!fit) return '';
+    if (fit.status === 'outside') return 'The setter trigger is outside the setter search: check Swap Z and Setter search in Settings.';
     return `The next tool can be up to ${fit.longer.toFixed(1)} mm longer or ${fit.shorter.toFixed(1)} mm shorter than this one.`;
 };
 
@@ -598,7 +599,13 @@ function renderWorkOffsets(active) {
     }
 }
 
+// Status reports re-render several times a second; the panel only follows these.
+let referenceInputs = [];
 function renderReference() {
+    const toolChange = toolChangeRoutine().reason ? null : settings.toolChange;
+    const inputs = [ui.reference, machine.modalWcs, ui.tcResult, toolChange, zTravel()];
+    if (referenceInputs.length > 0 && inputs.every((input, i) => input === referenceInputs[i])) return;
+    referenceInputs = inputs;
     const { wcs: offsets, g593, tlo } = ui.reference;
     const wcs = displayWcs();
     const storedWcs = referenceWcs(ui.reference);
@@ -609,7 +616,6 @@ function renderReference() {
     setText($('tc-workz'), mmText(offsets[wcs]?.[2]));
     setText($('tc-r'), mmText(g593?.[2]));
     setText($('tc-state'), label);
-    setText($('tc-state-note'), note);
     // Grbl reports [TLO:z]; FluidNC one value per axis, Z third
     const tloZ = tlo?.length === 1 ? tlo[0] : tlo?.[2];
     const tloText = mmText(tloZ);
@@ -621,12 +627,13 @@ function renderReference() {
         wcs,
         state,
         result,
-        toolChange: toolChangeRoutine().reason ? null : settings.toolChange,
+        toolChange,
         zTravel: zTravel(),
     });
     renderOffsetMap(map, state);
+    setText($('tc-state-note'), map.drift ? `Work Z0 moved ${signedMm(map.drift.mm)} mm. ${note}` : note);
     setText($('tc-trigger'), mmText(map.trigger));
-    const fit = fitText(map);
+    const fit = fitText(map.fit);
     setProp($('tc-fit'), 'hidden', fit === '');
     setText($('tc-fit'), fit);
     renderWorkOffsets(machine.modalWcs);

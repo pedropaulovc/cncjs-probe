@@ -1289,10 +1289,14 @@ test('embedded in CNCjs, the offset map follows the reference, and its texts sta
         assert.equal(await w.locator('#tc-trigger').innerText(), '—');
         assert.equal(await w.locator('#tc-fit').isVisible(), false);
         assert.ok((await shown()).includes('moved +12.250'));
+        assert.match(await w.locator('#tc-state-note').innerText(), /^Work Z0 moved \+12\.250 mm\. /);
         await shot('stale-up');
         await says('[G59.3:-214.000,1.000,-25.000]');
         assert.ok((await shown()).includes('moved -1.000'));
         await shot('stale-down');
+        // labels pushed down to the end of the rail
+        await says('[G54:0.000,0.000,-355.000]', '[G59.3:-354.000,1.000,-1.000]');
+        await shot('stale-bottom');
 
         await fire('controller:state', 'Grbl', grblState({ wcs: 'G55' }));
         assert.ok((await shown()).includes('Reference is for G54'));
@@ -1304,6 +1308,9 @@ test('embedded in CNCjs, the offset map follows the reference, and its texts sta
 
         await says('[TLO:4.500]');
         assert.match(await w.locator('#tc-tlo').innerText(), /4\.500 mm is active/);
+        // FluidNC: one value per axis, Z third
+        await says('[TLO:0.000,0.000,3.250,0.000]');
+        assert.match(await w.locator('#tc-tlo').innerText(), /3\.250 mm is active/);
         await w.locator('#tc-offsets > summary').click();
         assert.equal(await w.locator('#tc-wcs-G55-z').innerText(), '-120.250');
         assert.equal(await w.locator('#tc-wcs-G56-z').innerText(), '—');
