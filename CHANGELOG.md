@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-21
+
 - **Offset map in the Reference panel.** A drawing shows work Z0 and the setter
   trigger on the machine Z travel, and beside it whether the setter sits above or
   below the stock top (R), whether the last tool measured is longer or shorter, and
