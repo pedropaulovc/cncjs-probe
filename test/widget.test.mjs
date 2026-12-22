@@ -643,6 +643,8 @@ test('embedded in CNCjs, a program paused at M6 resumes only after a measurement
         assert.equal(await w.locator('#tc-before').innerText(), '-180.594');
         assert.equal(await w.locator('#tc-after').innerText(), '-165.500');
         assert.equal(await w.locator('#tc-diff').innerText(), 'The new tool is 15.094 mm longer than the previous one.');
+        assert.equal(await w.locator('#tc-map-delta-label').textContent(), 'Δ longer');
+        assert.deepEqual(await mapCollisions(w), []);
 
         // a reference that went stale since locks it again
         await reply('[G54:0.000,0.000,-160.000]');
@@ -688,7 +690,7 @@ test('embedded in CNCjs, Tool change reads $# by itself once, and again after a 
         assert.equal(await w.locator('#tc-reference').getAttribute('data-state'), 'ok');
         assert.equal(await w.locator('#tc-workz').innerText(), '-180.594');
         // FluidNC gives the TLO per axis, Z third
-        assert.equal(await w.locator('#tc-tlo').innerText(), '0.000');
+        assert.equal(await w.locator('#tc-tlo').isVisible(), false);
         // nothing else was sent; coming back to the mode does not read again
         await w.getByRole('button', { name: 'Zero', exact: true }).click();
         await w.getByRole('button', { name: 'Tool change', exact: true }).click();
@@ -1234,6 +1236,85 @@ test('embedded in CNCjs, M6 measured progress survives reload for the same M6 bu
         assert.equal(await w.locator('#tc-m6').isVisible(), true);
         await fire('disconnect');
         assert.equal(await w.locator('#tc-m6').isVisible(), false);
+        assert.deepEqual(errors, []);
+    } finally {
+        await ctx.close();
+    }
+});
+
+// Texts of the drawing that run into each other, off it, or (R, Δ and the notes) into a block.
+const mapCollisions = (w) => w.locator('#tc-map').evaluate((svg) => {
+    const box = (el) => el.getBoundingClientRect();
+    const hit = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 3;
+    const texts = [...svg.querySelectorAll('text')].filter((t) => t.textContent && box(t).width);
+    const blocks = [...svg.querySelectorAll('rect, .tool')].filter((el) => box(el).width);
+    const frame = box(svg);
+    return texts.flatMap((t, i) => {
+        const inside = ['Setter', 'Stock'].includes(t.textContent);
+        const outside = box(t).left < frame.left - 1 || box(t).right > frame.right + 1 || box(t).bottom > frame.bottom + 1;
+        return [
+            ...(outside ? [`${t.textContent} off the drawing`] : []),
+            ...texts.slice(i + 1).filter((other) => hit(box(t), box(other))).map((other) => `${t.textContent} / ${other.textContent}`),
+            ...(inside ? [] : blocks.filter((b) => hit(box(t), box(b))).map((b) => `${t.textContent} on ${b.id || 'tool'}`)),
+        ];
+    });
+});
+
+test('embedded in CNCjs, the offset map follows the reference, and its texts stay readable in every state', async () => {
+    const page = await toolChangeSetup({ offsets: ['[G54:0.000,0.000,-182.750]', '[G55:0.000,0.000,-120.250]', '[G59.3:-182.750,1.000,-25.000]', '[TLO:0.000]'] });
+    const { ctx, w, fire, errors, reply } = page;
+    const shown = async () => (await w.locator('#tc-map text').evaluateAll((all) => all.filter((t) => t.getBoundingClientRect().width).map((t) => t.textContent)));
+    const says = async (...lines) => {
+        for (const line of lines) await reply(line);
+    };
+    const shot = async (name) => {
+        assert.deepEqual(await mapCollisions(w), [], name);
+    };
+    try {
+        assert.equal(await w.locator('#tc-trigger').innerText(), '-207.750');
+        assert.equal(await w.locator('#tc-fit').innerText(), 'The next tool can be up to 122.7 mm longer or 142.2 mm shorter than this one.');
+        await shot('ok-setter-below');
+
+        await says('[G54:0.000,0.000,-215.000]', '[G59.3:-215.000,1.000,25.000]');
+        assert.equal(await w.locator('#tc-trigger').innerText(), '-190.000');
+        await shot('ok-setter-above');
+        await says('[G59.3:-215.000,1.000,0.200]');
+        await shot('ok-near-level');
+        await says('[G59.3:-215.000,1.000,0.000]');
+        assert.equal((await shown()).includes('R'), false);
+        await shot('ok-level');
+
+        // stale: R may not belong to this work Z0, so no trigger is claimed
+        await says('[G59.3:-227.250,1.000,-25.000]');
+        assert.equal(await w.locator('#tc-trigger').innerText(), '—');
+        assert.equal(await w.locator('#tc-fit').isVisible(), false);
+        assert.ok((await shown()).includes('moved +12.250'));
+        assert.match(await w.locator('#tc-state-note').innerText(), /^Work Z0 moved \+12\.250 mm\. /);
+        await shot('stale-up');
+        await says('[G59.3:-214.000,1.000,-25.000]');
+        assert.ok((await shown()).includes('moved -1.000'));
+        await shot('stale-down');
+        // labels pushed down to the end of the rail
+        await says('[G54:0.000,0.000,-355.000]', '[G59.3:-354.000,1.000,-1.000]');
+        await shot('stale-bottom');
+
+        await fire('controller:state', 'Grbl', grblState({ wcs: 'G55' }));
+        assert.ok((await shown()).includes('Reference is for G54'));
+        await shot('wrong-wcs');
+        await fire('controller:state', 'Grbl', grblState());
+        await says('[G59.3:0.000,0.000,0.000]');
+        assert.ok((await shown()).includes('No reference stored'));
+        await shot('missing');
+
+        await says('[TLO:4.500]');
+        assert.match(await w.locator('#tc-tlo').innerText(), /4\.500 mm is active/);
+        // FluidNC: one value per axis, Z third
+        await says('[TLO:0.000,0.000,3.250,0.000]');
+        assert.match(await w.locator('#tc-tlo').innerText(), /3\.250 mm is active/);
+        await w.locator('#tc-offsets > summary').click();
+        assert.equal(await w.locator('#tc-wcs-G55-z').innerText(), '-120.250');
+        assert.equal(await w.locator('#tc-wcs-G56-z').innerText(), '—');
+        await shot('tlo-and-offsets');
         assert.deepEqual(errors, []);
     } finally {
         await ctx.close();

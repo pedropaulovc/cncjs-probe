@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- **Offset map in the Reference panel.** A drawing shows work Z0 and the setter
+  trigger on the machine Z travel, and beside it whether the setter sits above or
+  below the stock top (R), whether the last tool measured is longer or shorter, and
+  how far work Z0 moved when the reference is **Stale**. The panel also shows the
+  setter trigger, how much longer or shorter the next tool can be and still be
+  measured, and, under **All work offsets**, the Z of `G54`–`G59`. The TLO row is
+  gone: a nonzero TLO now shows a warning instead.
+
 ## [0.2.4] - 2026-12-19
 
 - **Measure tool keeps every work offset right.** A tool-length change moves

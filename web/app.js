@@ -51,6 +51,7 @@ import {
     toolChangeBlocks,
     toolChangeProblems,
 } from './lib/setter-reference.js';
+import { MARK_IDS, RAIL_BOTTOM, offsetMap } from './lib/offset-map.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -514,7 +515,97 @@ const referenceText = (state, wcs, storedWcs) => {
 };
 const mmText = (value) => (Number.isFinite(value) ? value.toFixed(3) : '—');
 
+const signedMm = (mm) => `${mm > 0 ? '+' : ''}${mm.toFixed(3)}`;
+const showSvg = (el, shown) => setAttr(el, 'display', shown ? 'inline' : 'none');
+
+function renderOffsetMap(map, state) {
+    setData($('tc-map'), 'state', state);
+    for (const id of MARK_IDS) {
+        const group = $(`tc-map-${id}`);
+        const mark = map.marks.find((m) => m.id === id);
+        showSvg(group, mark);
+        if (!mark) continue;
+        const [tick, leader, label] = group.children;
+        const y = mark.y.toFixed(1);
+        const labelY = mark.labelY.toFixed(1);
+        setAttr(tick, 'd', `M5 ${y}H15`);
+        setAttr(leader, 'd', `M15 ${y}L27 ${labelY}`);
+        setAttr(label, 'y', (mark.labelY + 4).toFixed(1));
+        setText(label, mark.label);
+    }
+
+    const { setterTop, stockTop, delta, drift } = map;
+    const measured = map.trigger !== null;
+    // an unread stock is an outline, level with the setter's
+    const stockY = stockTop ?? setterTop;
+    setAttr($('tc-map-setter'), 'y', String(setterTop));
+    setAttr($('tc-map-setter'), 'height', String(RAIL_BOTTOM - setterTop));
+    setData($('tc-map-stock'), 'level', stockTop === null ? 'unknown' : 'known');
+    setAttr($('tc-map-stock'), 'y', String(stockY));
+    setAttr($('tc-map-stock'), 'height', String(RAIL_BOTTOM - stockY));
+    setAttr($('tc-map-z0'), 'y', String(stockY - 5));
+    showSvg($('tc-map-z0'), stockTop !== null && !drift);
+
+    showSvg($('tc-map-tool'), measured);
+    showSvg($('tc-map-r'), measured);
+    if (measured) {
+        setAttr($('tc-map-shank'), 'd', `M174 44H182V${setterTop}H174Z`);
+        setAttr($('tc-map-r-levels'), 'd', `M198 ${setterTop}H222M206 ${stockY}H236`);
+        setAttr($('tc-map-r-arrow'), 'd', `M214 ${setterTop}V${stockY}`);
+        showSvg($('tc-map-r-arrow'), setterTop !== stockY);
+        setAttr($('tc-map-r-label'), 'y', String((setterTop + stockY) / 2 + 4));
+        setText($('tc-map-r-label'), setterTop === stockY ? '' : 'R');
+    }
+
+    showSvg($('tc-map-delta'), delta);
+    if (delta) {
+        setAttr($('tc-map-delta-levels'), 'd', `M148 ${delta.y}H182M148 ${setterTop}H158`);
+        setAttr($('tc-map-delta-arrow'), 'd', `M152 ${delta.y}V${setterTop}`);
+        setAttr($('tc-map-delta-label'), 'y', String((delta.y + setterTop) / 2 + 4));
+        setText($('tc-map-delta-label'), `Δ ${delta.change}`);
+    }
+
+    showSvg($('tc-map-drift'), drift);
+    if (drift) {
+        setAttr($('tc-map-drift-level'), 'd', `M230 ${drift.y}H298`);
+        setAttr($('tc-map-drift-label'), 'y', String(Math.min(stockY, drift.y) - 5));
+        setText($('tc-map-drift-label'), `moved ${signedMm(drift.mm)}`);
+    }
+    setText($('tc-map-caption'), map.caption);
+}
+
+const fitText = (fit) => {
+    if (!fit) return '';
+    if (fit.status === 'outside') return 'The setter trigger is outside the setter search: check Swap Z and Setter search in Settings.';
+    return `The next tool can be up to ${fit.longer.toFixed(1)} mm longer or ${fit.shorter.toFixed(1)} mm shorter than this one.`;
+};
+
+for (const name of WCS_NAMES) {
+    const label = document.createElement('span');
+    label.id = `tc-wcs-${name}`;
+    label.textContent = name;
+    const value = document.createElement('span');
+    value.id = `tc-wcs-${name}-z`;
+    value.className = 'num';
+    $('tc-wcs').append(label, value);
+}
+
+function renderWorkOffsets(active) {
+    for (const name of WCS_NAMES) {
+        const kind = name === active ? 'active' : 'other';
+        setData($(`tc-wcs-${name}`), 'wcs', kind);
+        setData($(`tc-wcs-${name}-z`), 'wcs', kind);
+        setText($(`tc-wcs-${name}-z`), mmText(ui.reference.wcs[name]?.[2]));
+    }
+}
+
+// Status reports re-render several times a second; the panel only follows these.
+let referenceInputs = [];
 function renderReference() {
+    const toolChange = toolChangeRoutine().reason ? null : settings.toolChange;
+    const inputs = [ui.reference, machine.modalWcs, ui.tcResult, toolChange, zTravel()];
+    if (referenceInputs.length > 0 && inputs.every((input, i) => input === referenceInputs[i])) return;
+    referenceInputs = inputs;
     const { wcs: offsets, g593, tlo } = ui.reference;
     const wcs = displayWcs();
     const storedWcs = referenceWcs(ui.reference);
@@ -524,11 +615,28 @@ function renderReference() {
     setText($('tc-workz-label'), `Work Z0 (${wcs} Z)`);
     setText($('tc-workz'), mmText(offsets[wcs]?.[2]));
     setText($('tc-r'), mmText(g593?.[2]));
-    // Grbl reports [TLO:z]; FluidNC one value per axis, Z third
-    setText($('tc-tlo'), mmText(tlo?.length === 1 ? tlo[0] : tlo?.[2]));
     setText($('tc-state'), label);
-    setText($('tc-state-note'), note);
+    // Grbl reports [TLO:z]; FluidNC one value per axis, Z third
+    const tloZ = tlo?.length === 1 ? tlo[0] : tlo?.[2];
+    const tloText = mmText(tloZ);
+    setProp($('tc-tlo'), 'hidden', !Number.isFinite(tloZ) || Number(tloText) === 0);
+    setText($('tc-tlo'), `A tool length offset (TLO) of ${tloText} mm is active, which this workflow does not use. Status clears it (G49).`);
     const result = ui.tcResult;
+    const map = offsetMap({
+        reference: ui.reference,
+        wcs,
+        state,
+        result,
+        toolChange,
+        zTravel: zTravel(),
+    });
+    renderOffsetMap(map, state);
+    setText($('tc-state-note'), map.drift ? `Work Z0 moved ${signedMm(map.drift.mm)} mm. ${note}` : note);
+    setText($('tc-trigger'), mmText(map.trigger));
+    const fit = fitText(map.fit);
+    setProp($('tc-fit'), 'hidden', fit === '');
+    setText($('tc-fit'), fit);
+    renderWorkOffsets(machine.modalWcs);
     setProp($('tc-result'), 'hidden', !result);
     if (!result) return;
     setText($('tc-before-label'), `Previous ${result.wcs} Z`);
