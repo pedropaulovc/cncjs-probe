@@ -96,6 +96,28 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
 .kv .num { font-family: var(--font-num); text-align: right; }
 #tc-reference[data-state="ok"] #tc-state { color: var(--ok); }
 #tc-reference[data-state="stale"] #tc-state, #tc-reference[data-state="wrong-wcs"] #tc-state, #tc-reference[data-state="missing"] #tc-state { color: var(--off); }
+#tc-map { display: block; width: 100%; height: auto; font-size: 11px; fill: var(--ink); --setter: #286090; --z0: #2d7a2d; --warn: #a05a00; }
+#tc-map .line { fill: none; stroke: var(--ink); }
+#tc-map .faint { fill: #666; }
+#tc-map .rail { stroke: #aaa; stroke-width: 3; }
+#tc-map .leader { fill: none; stroke: #999; }
+#tc-map .tick { stroke: #666; stroke-width: 2; }
+#tc-map .dash { stroke-dasharray: 3 2; }
+#tc-map .tool { fill: #ccc; stroke: #666; }
+#tc-map-setter { fill: #d9e8f5; stroke: var(--setter); }
+#tc-map-stock { fill: #e3efe0; stroke: var(--z0); }
+#tc-map-trigger .tick { stroke: var(--setter); }
+#tc-map-trigger text { fill: var(--setter); font-weight: bold; }
+#tc-map-workZ .tick { stroke: var(--z0); }
+#tc-map-workZ text, #tc-map-z0 { fill: var(--z0); font-weight: bold; }
+#tc-map-stored .tick, #tc-map-drift path { stroke: var(--warn); }
+#tc-map-stored text, #tc-map-drift text { fill: var(--warn); }
+#tc-map-drift text { font-weight: bold; }
+#tc-map:not([data-state="ok"]) #tc-map-setter, #tc-map-stock[data-level="unknown"] { fill: none; stroke: #999; stroke-dasharray: 3 2; }
+#tc-wcs { display: grid; grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr); gap: 2px 8px; margin: 6px 0 4px; font-size: 12px; }
+#tc-wcs .num { font-family: var(--font-num); text-align: right; }
+#tc-wcs [data-wcs="active"] { font-weight: bold; }
+#tc-offsets > summary { font-size: 12px; }
 #tc-setter-check { margin-left: 6px; font-weight: bold; }
 #tc-setter-check[data-state="passed"] { color: var(--ok); }
 #tc-setter-check[data-state="failed"] { color: var(--off); }
@@ -179,13 +201,39 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
 
     <div class="panel" id="tc-reference" data-state="unknown" role="region" aria-labelledby="tc-reference-title">
       <h2 id="tc-reference-title">Reference</h2>
+      <!-- The rows below say the same in text. Levels, marks and texts come from lib/offset-map.js -->
+      <svg id="tc-map" viewBox="0 0 300 164" data-state="unknown" aria-hidden="true">
+        <defs><marker id="tc-map-arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8Z"/></marker></defs>
+        <text class="faint" x="0" y="11">Machine Z</text>
+        <text class="faint" x="300" y="11" text-anchor="end">Not to scale</text>
+        <path class="rail" d="M10 26V160"/>
+        <g id="tc-map-top"><path class="tick"/><path class="leader"/><text x="30"></text></g>
+        <g id="tc-map-swap"><path class="tick"/><path class="leader"/><text x="30"></text></g>
+        <g id="tc-map-trigger"><path class="tick"/><path class="leader"/><text x="30"></text></g>
+        <g id="tc-map-workZ"><path class="tick"/><path class="leader"/><text x="30"></text></g>
+        <g id="tc-map-stored"><path class="tick"/><path class="leader"/><text x="30"></text></g>
+        <g id="tc-map-end"><path class="tick"/><path class="leader"/><text x="30"></text></g>
+        <path class="line" d="M150 160H300"/>
+        <rect id="tc-map-setter" x="158" width="40"/>
+        <text x="178" y="154" text-anchor="middle">Setter</text>
+        <rect id="tc-map-stock" x="236" width="62"/>
+        <text x="267" y="154" text-anchor="middle">Stock</text>
+        <text id="tc-map-z0" x="298" text-anchor="end">Z0</text>
+        <g id="tc-map-tool"><path class="tool" d="M164 26H192V44H164Z"/><path id="tc-map-shank" class="tool"/></g>
+        <g id="tc-map-r"><path id="tc-map-r-levels" class="leader dash"/><path id="tc-map-r-arrow" class="line" marker-start="url(#tc-map-arrow)" marker-end="url(#tc-map-arrow)"/><text id="tc-map-r-label" x="221" font-weight="bold">R</text></g>
+        <g id="tc-map-delta"><path id="tc-map-delta-levels" class="leader dash"/><path id="tc-map-delta-arrow" class="line"/><text id="tc-map-delta-label" x="146" text-anchor="end" font-weight="bold"></text></g>
+        <g id="tc-map-drift"><path id="tc-map-drift-level" class="dash" stroke-width="2"/><text id="tc-map-drift-label" x="298" text-anchor="end"></text></g>
+        <text id="tc-map-caption" x="298" y="60" text-anchor="end" font-weight="bold"></text>
+      </svg>
+      <p id="tc-fit"></p>
       <div class="kv">
         <span id="tc-workz-label">Work Z0 (G54 Z)</span><span class="num" id="tc-workz"></span>
         <span>Setter reference R (G59.3 Z)</span><span class="num" id="tc-r"></span>
-        <span>Tool length offset (TLO)</span><span class="num" id="tc-tlo"></span>
+        <span>Setter trigger (Z0 + R)</span><span class="num" id="tc-trigger"></span>
         <span>State</span><strong id="tc-state"></strong>
       </div>
       <p class="text-muted" id="tc-state-note"></p>
+      <p class="alert alert-warning" id="tc-tlo" hidden></p>
       <div id="tc-result" hidden>
         <div class="kv">
           <span id="tc-before-label">Previous G54 Z</span><span class="num" id="tc-before"></span>
@@ -193,6 +241,11 @@ details > summary:focus-visible { outline: 2px solid #66afe9; outline-offset: 2p
         </div>
         <p id="tc-diff" style="margin-top:4px"></p>
       </div>
+      <details id="tc-offsets">
+        <summary>All work offsets</summary>
+        <div id="tc-wcs"></div>
+        <p class="text-muted">Work Z0 of each WCS. Measure tool moves all six by the change in tool length.</p>
+      </details>
     </div>
 
     <div>

@@ -132,13 +132,26 @@ The panel reads the `$#` reply every block ends with (Status sends it too, and
 the widget reads `$#` by itself once the machine is Idle with no program running
 or held at an M6 and the controller settings are in, after joining a port and
 after a Zero routine has run): active WCS work Z0 (`G54`–`G59`), R (`G59.3 Z`),
-the TLO and the state: **OK**, **Stale** (G59.3 X is not active WCS Z, to 3
-decimals: work Z0 was changed after the reference), **Wrong WCS** (the reference
+the setter trigger (work Z0 + R) and the state: **OK**, **Stale** (G59.3 X is not
+active WCS Z, to 3 decimals: work Z0 was changed after the reference), **Wrong WCS** (the reference
 was stored for a different WCS than the active one), **Missing** (G59.3 Y is not
 1–6) or **Unknown** (not read yet). After Measure it shows the previous and new
 work Z0 and how much longer or shorter the new tool is. The panel only knows
 what `$#` said: a Z0 set from the Axes widget, the console or the pendant shows
 up at the next read, and Measure's interlock catches it in any case.
+
+The drawing has two parts. On the left, to scale, the machine Z travel with the
+swap Z, the setter trigger, work Z0 and the end of the setter search. On the
+right, not to scale, the setter beside the stock: R is the height between them,
+and after Measure Δ says whether the tool is longer or shorter than the previous
+one. With the reference Stale, it shows how far work Z0 moved instead. The setter
+trigger is only given while the reference reads OK, because R may not apply
+otherwise. Below the drawing is how much longer or shorter the next tool can be
+and still be measured, from the swap Z and setter search settings. **All work
+offsets** lists the Z of `G54`–`G59`, and a nonzero TLO shows a warning.
+
+These are spindle positions with the current tool in: how far a tool sticks out
+of the spindle is not known, only the difference between tools.
 
 ### Settings
 
